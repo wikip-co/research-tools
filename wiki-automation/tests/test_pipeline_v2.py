@@ -827,6 +827,44 @@ class PipelineV2Tests(unittest.TestCase):
         self.assertTrue(any(a["action"] == "normalized_unscoped_animal_bullet_on_mixed_review" for a in actions_mix))
         self.assertEqual(plan_mix["target_proposals"][0]["bullets"][0]["evidence_scope"], "review_summary")
 
+    def test_recover_truncated_simple_draft_json_salvages_complete_bullets(self) -> None:
+        from wiki_automation.local_publish import recover_truncated_simple_draft_json
+
+        truncated = """{
+  "decision": "publish_changes",
+  "study_type": "Systematic Review",
+  "target_proposals": [
+    {
+      "operation": "append_existing",
+      "target_path": "Natural Healing/Chemicals/Polyphenols/Flavonoids/Flavonols/quercetin.md",
+      "target_entity": "Quercetin",
+      "parent_heading": "## Disease / Symptom Treatment",
+      "heading": "### MASLD",
+      "rationale": "MASLD meta-analysis.",
+      "bullets": [
+        {
+          "text": "Quercetin significantly reduced liver enzymes (ALT, AST, GGT).",
+          "source_quote": "Quercetin significantly reduced liver enzymes (ALT, AST, GGT).",
+          "source_section": "Abstract",
+          "claim_kind": "source_finding",
+          "evidence_scope": "review_summary",
+          "subsection": "Liver Health"
+        },
+        {
+          "text": "According to EFSA guidelines, 1000 mg/day for 3 months is safe.",
+          "source_quote": "According to the European Food Safety Authority (EFSA) Guidelines, a daily dose of 1000 mg of"""
+        recovered = recover_truncated_simple_draft_json(truncated)
+        self.assertIsNotNone(recovered)
+        assert recovered is not None
+        self.assertEqual(recovered["decision"], "publish_changes")
+        self.assertEqual(len(recovered["target_proposals"]), 1)
+        self.assertEqual(len(recovered["target_proposals"][0]["bullets"]), 1)
+        self.assertIn("ALT, AST, GGT", recovered["target_proposals"][0]["bullets"][0]["text"])
+
+        # Truncated before any complete bullet returns None instead of fabricating data
+        too_early = '{"decision": "publish_changes", "target_proposals": [{"target_path": "a.md", "bullets": [{"text": "half'
+        self.assertIsNone(recover_truncated_simple_draft_json(too_early))
+
 
 if __name__ == "__main__":
     unittest.main()

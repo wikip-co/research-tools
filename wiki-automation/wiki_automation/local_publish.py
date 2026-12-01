@@ -1280,6 +1280,88 @@ def extract_json_object(value: str) -> dict[str, Any]:
     return payload
 
 
+def recover_truncated_simple_draft_json(raw: str) -> dict[str, Any] | None:
+    """Deterministically salvage complete bullets from a length-truncated simple draft JSON.
+
+    Scans raw output for the latest cleanly closed JSON object boundary, closes
+    open brackets/braces without fabricating partial fields, and returns the
+    parsed plan only when at least one complete target proposal with at least
+    one complete bullet (text, source_quote, source_section) survives.
+    """
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    if start == -1:
+        return None
+    text = text[start:]
+
+    in_string = False
+    escape = False
+    stack: list[str] = []
+    close_candidates: list[tuple[int, list[str]]] = []
+
+    for idx, ch in enumerate(text):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch == "}":
+            if not stack or stack[-1] != "{":
+                return None
+            stack.pop()
+            close_candidates.append((idx, list(stack)))
+        elif ch == "]":
+            if not stack or stack[-1] != "[":
+                return None
+            stack.pop()
+
+    closing_for = {"{": "}", "[": "]"}
+    for end_idx, remaining in reversed(close_candidates):
+        suffix = "".join(closing_for[opener] for opener in reversed(remaining))
+        try:
+            parsed = json.loads(text[: end_idx + 1] + suffix)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict) or parsed.get("decision") != "publish_changes":
+            continue
+        proposals = parsed.get("target_proposals")
+        if not isinstance(proposals, list):
+            continue
+        valid_proposals: list[dict[str, Any]] = []
+        for prop in proposals:
+            if not isinstance(prop, dict) or not str(prop.get("target_path") or "").strip():
+                continue
+            raw_bullets = prop.get("bullets")
+            if not isinstance(raw_bullets, list):
+                continue
+            complete_bullets = [
+                b
+                for b in raw_bullets
+                if isinstance(b, dict)
+                and str(b.get("text") or "").strip()
+                and str(b.get("source_quote") or "").strip()
+                and str(b.get("source_section") or "").strip()
+            ]
+            if complete_bullets:
+                cleaned_prop = dict(prop)
+                cleaned_prop["bullets"] = complete_bullets
+                valid_proposals.append(cleaned_prop)
+        if valid_proposals:
+            parsed["target_proposals"] = valid_proposals
+            return parsed
+    return None
+
+
 class ModelOutputJSONError(ValueError):
     """A model response arrived, but its requested JSON object was malformed."""
 
@@ -5573,41 +5655,62 @@ def run_local_publish(
             }
             format_repairs.append(repair_record)
             if source_call.get("finish_reason") == "length":
-                repair_record.update(
-                    {
-                        "status": "not_attempted",
-                        "reason": "draft_output_truncated_at_completion_limit",
-                    }
+                salvaged = (
+                    recover_truncated_simple_draft_json(exc.raw_output)
+                    if pipeline == "simple"
+                    else None
                 )
-                return model_failure("draft_output_truncated", exc)
-            try:
-                if progress:
-                    progress(f"format_repair_attempt_{attempt_number}")
-                plan = client.json_completion(
-                    system=(
-                        "You repair JSON syntax only. Preserve every field, string, array, "
-                        "claim, quote, citation, and decision exactly as supplied. Return only "
-                        "one syntactically valid JSON object. Do not add, remove, reinterpret, "
-                        "or fact-check content."
-                    ),
-                    user="MALFORMED_JSON_TO_REPAIR:\n" + exc.raw_output,
-                    max_tokens=MAX_DRAFT_OUTPUT_TOKENS,
-                )
-                repair_record.update(
-                    {
-                        "status": "repaired",
-                        "repair_call": len(client.calls),
-                    }
-                )
-            except Exception as repair_exc:
-                repair_record.update(
-                    {
-                        "status": "failed",
-                        "repair_call": len(client.calls),
-                        "error": str(repair_exc)[:1000],
-                    }
-                )
-                return model_failure("draft_format_repair", repair_exc)
+                if salvaged is not None:
+                    plan = salvaged
+                    repair_record.update(
+                        {
+                            "status": "repaired_truncated",
+                            "reason": "salvaged_complete_bullets_before_truncation",
+                            "salvaged_target_count": len(plan.get("target_proposals") or []),
+                            "salvaged_bullet_count": sum(
+                                len(t.get("bullets") or [])
+                                for t in (plan.get("target_proposals") or [])
+                                if isinstance(t, dict)
+                            ),
+                        }
+                    )
+                else:
+                    repair_record.update(
+                        {
+                            "status": "not_attempted",
+                            "reason": "draft_output_truncated_at_completion_limit",
+                        }
+                    )
+                    return model_failure("draft_output_truncated", exc)
+            else:
+                try:
+                    if progress:
+                        progress(f"format_repair_attempt_{attempt_number}")
+                    plan = client.json_completion(
+                        system=(
+                            "You repair JSON syntax only. Preserve every field, string, array, "
+                            "claim, quote, citation, and decision exactly as supplied. Return only "
+                            "one syntactically valid JSON object. Do not add, remove, reinterpret, "
+                            "or fact-check content."
+                        ),
+                        user="MALFORMED_JSON_TO_REPAIR:\n" + exc.raw_output,
+                        max_tokens=MAX_DRAFT_OUTPUT_TOKENS,
+                    )
+                    repair_record.update(
+                        {
+                            "status": "repaired",
+                            "repair_call": len(client.calls),
+                        }
+                    )
+                except Exception as repair_exc:
+                    repair_record.update(
+                        {
+                            "status": "failed",
+                            "repair_call": len(client.calls),
+                            "error": str(repair_exc)[:1000],
+                        }
+                    )
+                    return model_failure("draft_format_repair", repair_exc)
         except Exception as exc:
             return model_failure("drafting", exc)
         simple_normalization = (
