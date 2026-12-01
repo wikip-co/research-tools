@@ -15,7 +15,7 @@ Every rule here must stay concise, verifiable, and general across papers.
 2. **Capture BOTH study findings AND background healing properties.**
    - Extract every materially distinct direct outcome from Abstract, Results, and Conclusion as `source_finding` bullets, preserving exact numbers, dosages, durations, sample sizes, and statistical significance (`p` values, percentages, concentrations) when present.
    - Extract 3-6 distinct, non-duplicative traditional, nutritional, mechanistic, or historical healing properties stated in Introduction/Background/Review sections as `background_fact` bullets.
-   - Do not pad with generic study-aim sentences, prevalence stats, or assay/methods boilerplate.
+   - Do not pad with generic study-aim sentences, prevalence stats, assay/methods boilerplate, or meta-analysis statistical housekeeping (funnel plots, publication bias tests, PRISMA study counts, sensitivity analyses) unless the sentence states a direct healing property of `target_entity`.
 
 3. **Quote fidelity and paper-defined abbreviations.**
    - Every `source_quote` MUST be copied verbatim and contiguously from `SOURCE_PACKET`.

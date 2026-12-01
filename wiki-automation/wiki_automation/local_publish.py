@@ -2570,6 +2570,37 @@ def normalize_simple_draft_plan(
                     continue
                 seen_texts.add(key)
                 retained.append(piece)
+        # Prune stray off-entity bullets (e.g. meta-analysis funnel-plot / sensitivity
+        # housekeeping sentences) ONLY when at least one valid on-entity bullet remains.
+        # If every bullet fails entity support, retain them so validate_simple_draft_plan
+        # rejects the mismatched target explicitly.
+        if target_entity and retained:
+            on_entity: list[Any] = []
+            off_entity: list[Any] = []
+            for entry in retained:
+                if not isinstance(entry, dict):
+                    on_entity.append(entry)
+                    continue
+                q = str(entry.get("source_quote") or "")
+                t = str(entry.get("text") or "")
+                if (
+                    entity_mentioned_in_quote(target_entity, q, entity_aliases)
+                    and phrase_in_text(target_entity, t)
+                    and not passage_is_mere_mention(target_entity, q)
+                ):
+                    on_entity.append(entry)
+                else:
+                    off_entity.append(entry)
+            if on_entity and off_entity:
+                for dropped in off_entity:
+                    actions.append(
+                        {
+                            "target_index": target_index,
+                            "action": "dropped_off_entity_bullet",
+                            "text": dropped.get("text"),
+                        }
+                    )
+                retained = on_entity
         proposal["bullets"] = retained
     return actions
 

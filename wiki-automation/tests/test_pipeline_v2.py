@@ -196,6 +196,51 @@ class PipelineV2Tests(unittest.TestCase):
         )
         self.assertTrue(dead_anchor_links("Broken [(/article/10.1186/s12906-025-04951-6#ref-CR5"))
 
+    def test_normalization_prunes_stray_off_entity_bullets_when_valid_ones_exist(self) -> None:
+        packet = {
+            "title": "Curcumin meta-analysis",
+            "study_type": "Meta Analysis",
+            "body_markdown": (
+                "## Results\n\n"
+                "Curcumin significantly lowered serum CRP and TNF-alpha levels in patients with knee OA.\n"
+                "The visual analysis of the funnel plots revealed no publication bias.\n"
+            ),
+        }
+        plan = {
+            "decision": "publish_changes",
+            "study_type": "Meta Analysis",
+            "target_proposals": [
+                {
+                    "operation": "append_existing",
+                    "target_path": "Natural Healing/Chemicals/curcumin.md",
+                    "target_entity": "Curcumin",
+                    "heading": "## Healing Properties",
+                    "rationale": "Curcumin OA meta-analysis.",
+                    "bullets": [
+                        {
+                            "text": "Curcumin significantly lowered serum CRP and TNF-alpha levels in patients with knee OA.",
+                            "source_quote": "Curcumin significantly lowered serum CRP and TNF-alpha levels in patients with knee OA.",
+                            "source_section": "Results",
+                            "claim_kind": "source_finding",
+                            "evidence_scope": "review_summary",
+                            "subsection": "Anti-Inflammatory Effects",
+                        },
+                        {
+                            "text": "The visual analysis of the funnel plots revealed no publication bias.",
+                            "source_quote": "The visual analysis of the funnel plots revealed no publication bias.",
+                            "source_section": "Results",
+                            "claim_kind": "source_finding",
+                            "evidence_scope": "review_summary",
+                            "subsection": "Anti-Inflammatory Effects",
+                        },
+                    ],
+                }
+            ],
+        }
+        actions = normalize_simple_draft_plan(plan, packet=packet)
+        self.assertEqual(len(plan["target_proposals"][0]["bullets"]), 1)
+        self.assertTrue(any(a["action"] == "dropped_off_entity_bullet" for a in actions))
+
 
 if __name__ == "__main__":
     unittest.main()
