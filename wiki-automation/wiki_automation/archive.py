@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
+from urllib.request import Request
 
 from content_agent_core.url_safety import public_urlopen, validate_public_url
 
@@ -96,11 +97,28 @@ def candidate_pdf_urls(source: str, packet: dict[str, Any] | None = None) -> lis
     return deduped
 
 
+def _fetch_public_bytes(
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: int = 45,
+    max_bytes: int = 60 * 1024 * 1024,
+) -> tuple[bytes, str, str]:
+    validate_public_url(url)
+    request = Request(url, headers=headers)
+    with public_urlopen(request, timeout=timeout) as response:
+        payload = response.read(max_bytes + 1)
+        if len(payload) > max_bytes:
+            raise ValueError(f"Response exceeded {max_bytes} byte limit")
+        content_type = str(response.headers.get_content_type() or "")
+        final_url = str(response.geturl() or url)
+    return payload, content_type, final_url
+
+
 def _download_pdf(url: str, destination: Path, *, timeout: int = 45) -> tuple[bool, str]:
     """Download a candidate PDF URL safely and verify the %PDF header."""
     try:
-        validate_public_url(url)
-        payload, content_type, final_url = public_urlopen(
+        payload, content_type, final_url = _fetch_public_bytes(
             url,
             headers={
                 "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -119,8 +137,7 @@ def _download_pdf(url: str, destination: Path, *, timeout: int = 45) -> tuple[bo
             if meta_pdf:
                 nested = urljoin(final_url, meta_pdf.group(1).strip())
                 if nested != url:
-                    validate_public_url(nested)
-                    payload2, _, final_url2 = public_urlopen(
+                    payload2, _, final_url2 = _fetch_public_bytes(
                         nested,
                         headers={"User-Agent": "Mozilla/5.0", "Accept": "application/pdf,*/*;q=0.8"},
                         timeout=timeout,
@@ -263,8 +280,7 @@ def capture_source_archive(
 
         # 3. Fallback: safe raw HTML capture
         if archive_path is None:
-            validate_public_url(resolved_url)
-            payload, content_type, final_url = public_urlopen(
+            payload, content_type, final_url = _fetch_public_bytes(
                 resolved_url,
                 headers={"User-Agent": "Mozilla/5.0 (compatible; wikip-co-research/1.0)"},
                 timeout=min(timeout, 60),
