@@ -716,16 +716,25 @@ class PipelineV2Tests(unittest.TestCase):
         # 1) Token ceiling raised to avoid truncating rich review-paper plans at 6000 tokens
         self.assertGreaterEqual(SIMPLE_MAX_DRAFT_OUTPUT_TOKENS, 10000)
 
-        # 2) Bare / half-stripped Springer tooltip anchor link is cleaned cleanly
+        # 2) Bare / half-stripped / multiline Springer tooltip anchor link is cleaned cleanly
         dirty = (
             'Specifically, 100 mg Lipoic Acid/kg/day for 2 weeks i.p. '
-            '[(/article/10.1186/s12986-025-00954-9#ref-CR38 "U. Cakatay; Biogerontology 2005")] '
+            '[[38](/article/10.1186/s12986-025-00954-9#ref-CR38 "U. Cakatay; Biogerontology 2005, 6 (2), 87–93.\n'
+            '                  https://doi.org/10.1007/s10522-005-3462-x\n\n                ")] '
             'showed prooxidant effects.'
         )
         cleaned = simple_bullet_text_from_quote(dirty)
         self.assertNotIn("/article/", cleaned)
         self.assertNotIn("#ref-CR38", cleaned)
         self.assertIn("prooxidant effects.", cleaned)
+        dirty_bare = (
+            'Aged individuals [(/article/10.1186/s12986-025-00954-9#ref-CR61 "U. Cakatay; 2005.\n'
+            '  https://doi.org/10.1016/j.archger.2004.09.001 ")] may experience side effects.'
+        )
+        cleaned_bare = simple_bullet_text_from_quote(dirty_bare)
+        self.assertNotIn("/article/", cleaned_bare)
+        self.assertNotIn("#ref-CR61", cleaned_bare)
+        self.assertIn("may experience side effects.", cleaned_bare)
 
         # 3) Plural entity matches singular AND omega-3 PUFA / omega-3 FAs shorthands
         self.assertTrue(phrase_in_text("Omega-3 Fatty Acids", "genetically predicted omega-3 fatty acid levels"))

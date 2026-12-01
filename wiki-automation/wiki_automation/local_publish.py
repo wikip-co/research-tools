@@ -2235,17 +2235,17 @@ def simple_bullet_text_from_quote(quote: str) -> str:
 
     text = quote.strip()
     # Strip Springer/BMC/Nature bracketed citation links with optional hover titles
-    # (which themselves may contain parentheses such as "Nutrients. 2021;13(2):684.").
-    link_target = r'\((?:[^)"\n]|"[^"\n]*")+\)'
+    # (which themselves may contain parentheses or newlines such as "...\n https://doi.org/...").
+    link_target = r'\((?:[^)"]|"[^"]*")+\)'
     text = re.sub(
         rf"\[\s*(?:\[(?:\d+(?:\s*[-–,]\s*\d+)*)\]{link_target}(?:\s*[,–-]\s*)?)+\s*\]",
         "",
         text,
     )
     # Strip bare or half-stripped Springer/BMC reference tooltips such as
-    # `[(/article/10.1186/...#ref-CR38 "Author; Journal...")]` or `(/article/...#ref-CR5)`
+    # `[(/article/10.1186/...#ref-CR38 "Author; Journal...\n https://doi.org/...")]`
     text = re.sub(
-        r"\[?\s*(?:\[[^\]]*\])?\(/article/[^)\"\n]*(?:\"[^\"\n]*\"[^)\"\n]*)?\)\s*\]?",
+        r"\[?\s*(?:\[[^\]]*\])?\(/article/[^)\"]*(?:\"[^\"]*\"[^)\"]*)?\)\s*\]?",
         "",
         text,
     )
