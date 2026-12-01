@@ -327,6 +327,90 @@ class PipelineV2Tests(unittest.TestCase):
         broken = updated1 + "\n### Empty Section\n\n### Sibling Section\n\n- Content.[^1]\n"
         self.assertTrue(any("empty_added_heading" in i for i in rendered_heading_issues(updated1, broken)))
 
+    def test_review_meta_statement_filtered_and_body_evidence_candidates_extracted(self) -> None:
+        from wiki_automation.local_publish import (
+            body_evidence_candidates,
+            is_review_meta_statement,
+            results_quantitative_sentences,
+        )
+
+        self.assertTrue(
+            is_review_meta_statement(
+                "The effect of lipoic acid on the accumulation of fat in the liver is emphasized following different diet models, with the main mechanisms being summarized."
+            )
+        )
+        self.assertTrue(
+            is_review_meta_statement(
+                "Lipoic acid possesses excellent preventive effects on MASLD, which can provide new opportunities for clinical research."
+            )
+        )
+        self.assertFalse(
+            is_review_meta_statement(
+                "Lipoic acid activates AMPK and downregulates SREBP-1c expression to reduce hepatic triglyceride accumulation by 42% in high-fat-diet rats."
+            )
+        )
+        packet = {
+            "title": "Lipoic acid in MASLD: a review",
+            "study_type": "Review",
+            "abstract": "Lipoic acid (LA) alleviates MASLD. The main mechanisms are being summarized.",
+            "body_markdown": (
+                "## Abstract\n\nLipoic acid (LA) alleviates MASLD. The main mechanisms are being summarized.\n\n"
+                "## Lipoic acid and lipid metabolism\n\n"
+                "In high-fat diet rats, supplementation with LA at 100 mg/kg for 8 weeks reduced hepatic triglyceride content by 42% and downregulated SREBP-1c expression.\n"
+                "LA activates the AMPK signaling pathway to inhibit de novo lipogenesis and promote fatty acid beta-oxidation.\n\n"
+                "## Oxidation mechanism of lipoic acid\n\n"
+                "LA maintains cellular redox homeostasis through activating the NRF2 pathway and increasing superoxide dismutase activity.\n"
+            ),
+        }
+        body_cands = body_evidence_candidates(packet, preferred_entity="Lipoic Acid")
+        self.assertGreaterEqual(len(body_cands), 3)
+        # Quantitative sentence prioritized first, and alias LA expanded to Lipoic Acid
+        self.assertIn("42%", body_cands[0]["text"])
+        self.assertIn("Lipoic Acid", body_cands[0]["text"])
+        quant = results_quantitative_sentences(packet)
+        self.assertTrue(any("42%" in s for s in quant))
+
+        # Review meta bullet should be pruned during normalization when valid bullets exist
+        plan = {
+            "decision": "publish_changes",
+            "study_type": "Review",
+            "target_proposals": [
+                {
+                    "operation": "append_existing",
+                    "target_path": "Natural Healing/Chemicals/lipoic-acid.md",
+                    "target_entity": "Lipoic Acid",
+                    "heading": "## Healing Properties",
+                    "rationale": "Lipoic acid MASLD review.",
+                    "bullets": [
+                        {
+                            "text": "Lipoic acid activates the AMPK signaling pathway to inhibit de novo lipogenesis and promote fatty acid beta-oxidation.",
+                            "source_quote": "LA activates the AMPK signaling pathway to inhibit de novo lipogenesis and promote fatty acid beta-oxidation.",
+                            "source_section": "Lipoic acid and lipid metabolism",
+                            "claim_kind": "source_finding",
+                            "evidence_scope": "review_summary",
+                            "subsection": "Lipid Metabolism",
+                        },
+                        {
+                            "text": "Lipoic acid mechanisms in MASLD are being summarized in this review.",
+                            "source_quote": "LA activates the AMPK signaling pathway to inhibit de novo lipogenesis and promote fatty acid beta-oxidation.",
+                            "source_section": "Lipoic acid and lipid metabolism",
+                            "claim_kind": "source_finding",
+                            "evidence_scope": "review_summary",
+                            "subsection": "Liver Health",
+                        },
+                    ],
+                }
+            ],
+        }
+        # Give the meta bullet its own exact quote in packet to test meta pruning specifically
+        meta_quote = "The main mechanisms are being summarized."
+        packet["body_markdown"] += f"\nLipoic acid: {meta_quote}\n"
+        plan["target_proposals"][0]["bullets"][1]["source_quote"] = f"Lipoic acid: {meta_quote}"
+        plan["target_proposals"][0]["bullets"][1]["text"] = f"Lipoic acid: {meta_quote}"
+        actions = normalize_simple_draft_plan(plan, packet=packet)
+        self.assertEqual(len(plan["target_proposals"][0]["bullets"]), 1)
+        self.assertTrue(any(a["action"] == "dropped_review_meta_bullet" for a in actions))
+
 
 if __name__ == "__main__":
     unittest.main()

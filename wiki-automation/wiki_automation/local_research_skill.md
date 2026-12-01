@@ -12,10 +12,12 @@ Every rule here must stay concise, verifiable, and general across papers.
    - Only propose `create_new` when no existing candidate matches the primary subject AND the paper contains direct `source_finding` claims about that entity.
    - Never file a compound-specific study under an unrelated broad page just because tags overlap.
 
-2. **Capture BOTH study findings AND background healing properties.**
-   - Extract every materially distinct direct outcome from Abstract, Results, and Conclusion as `source_finding` bullets, preserving exact numbers, dosages, durations, sample sizes, and statistical significance (`p` values, percentages, concentrations) when present.
+2. **Capture BOTH rich body evidence AND background healing properties (avoid abstract-only summaries).**
+   - Extract every materially distinct direct outcome from Results, body sections, and Conclusion as `source_finding` bullets, preserving exact numbers, dosages, durations, sample sizes, molecular pathways (AMPK, NRF2, NF-κB, PPAR, SREBP-1c, etc.), and statistical significance (`p` values, percentages, concentrations) when present.
+   - For long review papers, draw the MAJORITY of your bullets from substantive body sections (`BODY_EVIDENCE_CANDIDATES` and topic sections)—not just the Abstract!
    - Extract 3-6 distinct, non-duplicative traditional, nutritional, mechanistic, or historical healing properties stated in Introduction/Background/Review sections as `background_fact` bullets.
-   - Do not pad with generic study-aim sentences, prevalence stats, assay/methods boilerplate, or meta-analysis statistical housekeeping (funnel plots, publication bias tests, PRISMA study counts, sensitivity analyses) unless the sentence states a direct healing property of `target_entity`.
+   - NEVER emit review meta-text ("being summarized", "presented in this review", "this review discusses", "provides new opportunities for clinical research"), generic study-aim sentences, prevalence stats, assay/methods boilerplate, or meta-analysis statistical housekeeping (funnel plots, publication bias tests, PRISMA study counts, sensitivity analyses).
+   - Match every bullet's `subsection` tightly to what that sentence actually proves: NEVER file a broad multi-disease list sentence under a single-organ subsection like `Neuroprotection` unless the sentence states neuroprotective evidence.
 
 3. **Quote fidelity and paper-defined abbreviations.**
    - Every `source_quote` MUST be copied verbatim and contiguously from `SOURCE_PACKET`.

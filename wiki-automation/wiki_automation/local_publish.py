@@ -780,6 +780,16 @@ METHODS_STATEMENT_PATTERN = (
     r"\b(?:approach|method|methods|process|processing|procedure|protocol|technique)\b"
     r"[\w\s]{0,80}?\b(?:was|were)\b\s+(?:used|applied|employed|developed|performed)"
 )
+REVIEW_META_STATEMENT_PATTERN = (
+    r"\b(?:"
+    r"(?:this|the present|our)\s+(?:review|article|paper|manuscript|study)\s+"
+    r"(?:aims?|summariz\w*|discuss\w*|focus\w*|examin\w*|outlin\w*|explor\w*|review\w*|present\w*|highlight\w*|provid\w*\s+an?\s+overview)"
+    r"|(?:is|are|was|were|being)\s+summariz(?:ed|ing)\b"
+    r"|(?:is|are)\s+presented\s+in\s+this\s+(?:review|paper|article)\b"
+    r"|in\s+this\s+review\s+we\b"
+    r"|can\s+provide\s+new\s+opportunities\s+for\s+(?:clinical|future)\s+research\b"
+    r")\b"
+)
 FORMULATION_TERM_PATTERN = r"\b(?:concentrates?|formulations?|extracts?|blends?)\b"
 
 
@@ -832,6 +842,11 @@ def is_methods_statement(text: str) -> bool:
     return bool(re.search(METHODS_STATEMENT_PATTERN, normalize_evidence(text)))
 
 
+def is_review_meta_statement(text: str) -> bool:
+    """Review scope/table-of-contents meta-text describes the article itself, not a property."""
+    return bool(re.search(REVIEW_META_STATEMENT_PATTERN, normalize_evidence(text)))
+
+
 def split_bullet_sentences(text: str) -> list[str]:
     """Split a multi-sentence bullet into one-idea sentences, conservatively."""
     raw = re.split(r"(?<=[.!?])\s+(?=[A-Z(])", text.strip())
@@ -876,26 +891,46 @@ def has_quantitative_content(text: str) -> bool:
 
 
 def results_quantitative_sentences(packet: dict[str, Any], limit: int = 12) -> list[str]:
-    """Exact Results-section sentences carrying quantitative outcomes."""
+    """Exact Results-section (or review body-section) sentences carrying quantitative outcomes."""
     sections, _references = source_prompt_sections(str(packet.get("body_markdown") or ""))
-    sentences: list[str] = []
-    for section in sections:
-        if not re.search(r"\bresults?\b|\boutcomes?\b", normalize_evidence(section["heading"])):
-            continue
-        text = re.sub(r"^#{1,6}[^\n]*\n+", "", section["text"])
-        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z(])", text):
-            sentence = sentence.strip()
-            if (
-                "\n" not in sentence
-                and has_quantitative_content(sentence)
-                and 60 <= len(sentence) <= 420
-                and not sentence.startswith(("#", "|", "!", "["))
-                and exact_source_passage(packet, sentence)
-            ):
-                sentences.append(sentence)
-            if len(sentences) >= limit:
-                return sentences
-    return sentences
+
+    def _collect(predicate: Callable[[str], bool]) -> list[str]:
+        found: list[str] = []
+        for section in sections:
+            if not predicate(section["heading"]):
+                continue
+            text = re.sub(r"^#{1,6}[^\n]*\n+", "", section["text"])
+            for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z(])", text):
+                sentence = sentence.strip()
+                if (
+                    "\n" not in sentence
+                    and has_quantitative_content(sentence)
+                    and 60 <= len(sentence) <= 420
+                    and not sentence.startswith(("#", "|", "!", "["))
+                    and not is_methods_statement(sentence)
+                    and not is_review_meta_statement(sentence)
+                    and exact_source_passage(packet, sentence)
+                ):
+                    found.append(sentence)
+                if len(found) >= limit:
+                    return found
+        return found
+
+    results_hits = _collect(
+        lambda heading: bool(re.search(r"\bresults?\b|\boutcomes?\b", normalize_evidence(heading)))
+    )
+    if results_hits:
+        return results_hits
+    # Review papers organize body content by topic rather than a literal Results heading.
+    return _collect(
+        lambda heading: (
+            prompt_relevant_section(heading)
+            and not re.search(
+                r"\b(?:abstract|introduction|background|methods?|materials?|references?|bibliography|conclusion|acknowledg|funding)\b",
+                normalize_evidence(heading),
+            )
+        )
+    )
 
 
 def section_summary_candidates(
@@ -2121,6 +2156,8 @@ def validate_simple_draft_plan(
                 and is_methods_statement(strip_scope_prefix(text, packet))
             ):
                 issues.append(f"{bullet_prefix}_methods_statement_not_effect_claim")
+            if is_review_meta_statement(strip_scope_prefix(text, packet)):
+                issues.append(f"{bullet_prefix}_review_meta_statement_not_effect_claim")
             normalized_quote = normalize_evidence(quote)
             if normalized_quote:
                 prior_target = assigned_quotes.setdefault(normalized_quote, target_index)
@@ -2236,7 +2273,7 @@ def core_result_candidates(
             continue
         if preferred_entity and not phrase_in_text(preferred_entity, sentence):
             continue
-        if is_methods_statement(sentence) or not re.search(
+        if is_methods_statement(sentence) or is_review_meta_statement(sentence) or not re.search(
             r"\b(?:improv\w*|enhanc\w*|attenuat\w*|decreas\w*|increas\w*|"
             r"efficacy|beneficial|potential|support\w*|associated|accumulat\w*)\b",
             normalized,
@@ -2254,6 +2291,99 @@ def core_result_candidates(
         if len(candidates) >= limit:
             break
     return candidates
+
+
+def body_evidence_candidates(
+    packet: dict[str, Any], preferred_entity: str = "", limit: int = 16
+) -> list[dict[str, str]]:
+    """Surface verbatim mechanistic and quantitative evidence from substantive body sections.
+
+    Especially important for long review papers where detailed mechanisms,
+    molecular targets, dosages, and animal/human outcomes live in topic-named
+    body sections rather than an Abstract or literal Results section.
+    """
+    sections, _references = source_prompt_sections(
+        str(packet.get("body_markdown") or "")
+    )
+    aliases = extract_entity_aliases(packet, preferred_entity) if preferred_entity else []
+    mechanistic_signal = re.compile(
+        r"\b(?:inhibit\w*|reduc\w*|decreas\w*|increas\w*|attenuat\w*|ameliorat\w*|"
+        r"alleviat\w*|suppress\w*|upregulat\w*|downregulat\w*|activat\w*|modulat\w*|"
+        r"improv\w*|protect\w*|prevent\w*|scaveng\w*|chelat\w*|block\w*|"
+        r"ampk|nrf2|nf.?kb|ppar|srebp|sirt1|ros|mitochondri\w*|apoptosis|ferroptosis|"
+        r"fibrosis|steatosis|triglyceride\w*|cholesterol|ldl|hdl|glucose|insulin|"
+        r"tnf|il.?6|il.?1|crp|alt|ast|ggt|blood pressure|oxidative stress|inflammation)\b",
+        re.IGNORECASE,
+    )
+    quantitative_hits: list[dict[str, str]] = []
+    mechanistic_hits: list[dict[str, str]] = []
+    per_section_cap = 3
+    seen_norm: set[str] = set()
+
+    for section in sections:
+        heading = str(section.get("heading") or "")
+        norm_heading = normalize_evidence(heading)
+        if not prompt_relevant_section(heading):
+            continue
+        if re.search(
+            r"\b(?:abstract|introduction|background|methods?|materials?|experimental\s+procedures?|study\s+design|references?|bibliography|conclusion|acknowledg|funding)\b",
+            norm_heading,
+        ):
+            continue
+        text = re.sub(r"^#{1,6}[^\n]*\n+", "", str(section.get("text") or ""))
+        section_count = 0
+        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z(])", text):
+            sentence = sentence.strip()
+            if (
+                "\n" in sentence
+                or not 60 <= len(sentence) <= 520
+                or sentence.startswith(("#", "|", "!", "["))
+                or not exact_source_passage(packet, sentence)
+            ):
+                continue
+            cleaned = simple_bullet_text_from_quote(
+                expand_entity_aliases(sentence, preferred_entity, aliases)
+                if preferred_entity and aliases
+                else sentence
+            )
+            if len(normalize_evidence(cleaned)) < 45:
+                continue
+            if is_methods_statement(cleaned) or is_review_meta_statement(cleaned):
+                continue
+            if preferred_entity and not entity_mentioned_in_quote(
+                preferred_entity, sentence, aliases
+            ):
+                continue
+            is_quant = has_quantitative_content(cleaned)
+            if not is_quant and not mechanistic_signal.search(cleaned):
+                continue
+            key = normalize_evidence(cleaned)
+            if key in seen_norm:
+                continue
+            seen_norm.add(key)
+            scope = (
+                "animal"
+                if bullet_has_species_cue(cleaned)
+                else ("in_vitro" if re.search(r"\b(?:in vitro|cell lines?|cells?)\b", cleaned, re.IGNORECASE) else "review_summary")
+            )
+            item = {
+                "text": cleaned,
+                "source_quote": sentence,
+                "source_section": heading,
+                "claim_kind": "source_finding",
+                "evidence_scope": scope,
+            }
+            item["suggested_subsection"] = infer_property_subsection(item)
+            if is_quant:
+                quantitative_hits.append(item)
+            else:
+                mechanistic_hits.append(item)
+            section_count += 1
+            if section_count >= per_section_cap:
+                break
+
+    combined = [*quantitative_hits, *mechanistic_hits]
+    return combined[:limit]
 
 
 def background_claim_candidates(
@@ -2570,10 +2700,8 @@ def normalize_simple_draft_plan(
                     continue
                 seen_texts.add(key)
                 retained.append(piece)
-        # Prune stray off-entity bullets (e.g. meta-analysis funnel-plot / sensitivity
-        # housekeeping sentences) ONLY when at least one valid on-entity bullet remains.
-        # If every bullet fails entity support, retain them so validate_simple_draft_plan
-        # rejects the mismatched target explicitly.
+        # Prune stray off-entity or review meta-text bullets ONLY when at least one
+        # valid on-entity claim bullet remains.
         if target_entity and retained:
             on_entity: list[Any] = []
             off_entity: list[Any] = []
@@ -2587,16 +2715,22 @@ def normalize_simple_draft_plan(
                     entity_mentioned_in_quote(target_entity, q, entity_aliases)
                     and phrase_in_text(target_entity, t)
                     and not passage_is_mere_mention(target_entity, q)
+                    and not is_review_meta_statement(strip_scope_prefix(t, packet))
                 ):
                     on_entity.append(entry)
                 else:
                     off_entity.append(entry)
             if on_entity and off_entity:
                 for dropped in off_entity:
+                    action_name = (
+                        "dropped_review_meta_bullet"
+                        if is_review_meta_statement(str(dropped.get("text") or ""))
+                        else "dropped_off_entity_bullet"
+                    )
                     actions.append(
                         {
                             "target_index": target_index,
-                            "action": "dropped_off_entity_bullet",
+                            "action": action_name,
                             "text": dropped.get("text"),
                         }
                     )
@@ -3641,7 +3775,11 @@ def simple_draft_prompt(
         }
         for candidate in candidates
     ]
-    preferred_entity = str((new_article_seed or {}).get("target_entity") or "")
+    preferred_entity = str(
+        (new_article_seed or {}).get("target_entity")
+        or (candidates[0].get("title") if candidates else "")
+        or ""
+    )
     rules = """Extract and place the paper in this same pass.
 
 1. Extract the paper's core results as source_finding bullets. Also extract as much useful, non-duplicative traditional, historical, nutritional, or background healing information as the paper itself states as background_fact bullets. Do not follow or cite the paper's references.
@@ -3649,11 +3787,11 @@ def simple_draft_prompt(
 3. Preserve evidence strength and limitations. Rat/mouse/animal findings use evidence_scope animal, keep the species/model explicit in each bullet, and must not imply human efficacy. Do not request or emit a generic evidence-warning blockquote. Composition measurements use composition.
 4. Map each claim only to a page whose primary entity appears in both the claim text and exact quote. Prefer one focused target. Use an existing candidate when it is genuinely compatible; otherwise create the seeded entity page or another safe page under DOMAIN.
 5. For a new page, provide a neutral definition lead saying what the entity is, focused tags, and an existing category rationale. Do not put a health claim in an uncited definition lead.
-6. Under ## Healing Properties, give every bullet a concise property-named subsection such as Glycemic Control, Lipid Metabolism, Blood Pressure, Vitamin A Status, Nutrient Composition, or Carotenoid Content. Group related direct and background bullets under the same property where appropriate.
+6. Under ## Healing Properties, give every bullet a concise property-named subsection such as Glycemic Control, Lipid Metabolism, Blood Pressure, Vitamin A Status, Nutrient Composition, or Carotenoid Content. Group related direct and background bullets under the same property where appropriate. Never file a multi-disease list sentence under a single-organ subsection (such as Neuroprotection) unless the sentence states a specific neuroprotective mechanism or outcome.
 7. When SECTION_SUMMARY_CANDIDATES contains an objective/thesis for the selected entity, include the best one as section_summary. Its text may remove an introductory phrase such as 'The objective was to investigate whether' but must remain near-verbatim and retain the animal model.
-8. CORE_RESULT_CANDIDATES identifies distinct high-signal abstract findings. Include every materially distinct candidate supported by the selected target entity unless a more specific Results bullet already captures the same outcome. Do not omit separate vitamin, sugar-independence, comparative-efficacy, or limitation findings merely because another metabolic outcome was included.
+8. CORE_RESULT_CANDIDATES identifies distinct high-signal abstract findings, and BODY_EVIDENCE_CANDIDATES identifies rich verbatim mechanistic and quantitative outcomes from substantive body sections. For long papers and reviews, draw the MAJORITY of your bullets from substantive body sections (concrete molecular pathways, dosages, durations, animal/clinical trial outcomes) rather than repeating abstract summaries; aim for 8 to 14 distinct, substantive bullets when supported.
 9. BACKGROUND_CLAIM_CANDIDATES identifies useful source-exact background properties. When they support the selected target entity, include each distinct property and normally retain three to six such candidates when available. Publisher citation markers in their quotes are context only: remove those markers from visible text and still cite only the main scraped article.
-10. Prefer concrete Results outcomes, including quantitative findings when available. Keep the update useful but bounded: at most four target sections and sixteen bullets per section.
+10. Prefer concrete Results and body-section outcomes, including quantitative findings when available. Never emit review meta-text sentences describing what the article covers or summarizes (for example 'being summarized', 'this review discusses', or 'provide new opportunities for clinical research'). Keep the update useful but bounded: at most four target sections and sixteen bullets per section.
 11. Return needs_review only when source identity, evidence, taxonomy, or placement truly cannot be resolved from this packet. Return only the JSON object; there will be no repair or critic pass.
 12. Set study_type exactly as JSON_CONTRACT instructs. When a recorded study type is given, copy it character for character; put design detail such as trial counts in bullets, not in study_type.
 13. Never emit near-duplicate bullets: when two candidate passages report the same outcome (for example overlapping subgroup sentences), keep only the most complete one. Background_fact bullets must add a distinct property not already covered by a result bullet; do not pad with generic introduction sentences such as study aims, prevalence statistics, or food-source lists unless they state a healing property of the entity.
@@ -3673,6 +3811,11 @@ def simple_draft_prompt(
             "CORE_RESULT_CANDIDATES:\n"
             + json.dumps(
                 core_result_candidates(packet, preferred_entity=preferred_entity),
+                indent=2,
+            ),
+            "BODY_EVIDENCE_CANDIDATES:\n"
+            + json.dumps(
+                body_evidence_candidates(packet, preferred_entity=preferred_entity),
                 indent=2,
             ),
             "BACKGROUND_CLAIM_CANDIDATES:\n"
