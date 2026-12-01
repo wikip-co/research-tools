@@ -679,12 +679,17 @@ def extract_entity_aliases(packet: dict[str, Any], target_entity: str) -> list[s
     if not entity_words:
         return []
     entity_pattern = r"[\s\-]+".join(entity_words) + r"s?"
+    # Also recognize derived formulation abbreviations explicitly naming target_entity,
+    # e.g. `green tea extract (GTE)`, `green tea polyphenols (GTP)`, `garlic extract (GE)`.
+    formulation_tail = (
+        r"(?:\s+(?:extract|oil|juice|powder|concentrate|polyphenol(?:s|-enriched\s+product)?|supplementation)s?){0,2}"
+    )
     # Case-insensitive match on entity name, case-sensitive uppercase acronym in parens
     pattern_after = re.compile(
-        rf"(?i:\b{entity_pattern})\s*\(([A-Z][A-Za-z0-9\-]{{1,6}})\)"
+        rf"(?i:\b{entity_pattern}{formulation_tail})\s*\(([A-Z][A-Za-z0-9\-]{{1,6}})\)"
     )
     pattern_before = re.compile(
-        rf"\b([A-Z][A-Za-z0-9\-]{{1,6}})\s*\((?i:{entity_pattern})\)"
+        rf"\b([A-Z][A-Za-z0-9\-]{{1,6}})\s*\((?i:{entity_pattern}{formulation_tail})\)"
     )
     forbidden = {"IN", "OR", "OF", "TO", "BY", "AS", "AT", "ON", "AN", "IF", "IS", "IT", "NO", "SO", "UP", "US", "WE"}
     aliases: list[str] = []

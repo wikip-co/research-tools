@@ -33,6 +33,12 @@ class PipelineV2Tests(unittest.TestCase):
         }
         aliases = extract_entity_aliases(packet, "Tualang Honey")
         self.assertIn("TH", aliases)
+        gt_packet = {
+            "abstract": "We evaluated green tea extract (GTE) and green tea polyphenol-enriched product (GTP) in mouse models.",
+        }
+        gt_aliases = extract_entity_aliases(gt_packet, "Green Tea")
+        self.assertIn("GTE", gt_aliases)
+        self.assertIn("GTP", gt_aliases)
         quote = "TH shows bactericidal and bacteriostatic activity against gram-positive and gram-negative bacteria."
         self.assertTrue(entity_mentioned_in_quote("Tualang Honey", quote, aliases))
         expanded = expand_entity_aliases(quote, "Tualang Honey", aliases)
