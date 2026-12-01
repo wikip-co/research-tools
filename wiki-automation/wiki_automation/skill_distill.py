@@ -64,6 +64,9 @@ def _infer_alert_name_from_packet_dir(packet_path: Path | None) -> str:
         top = report.get("top_candidate") or {}
         if isinstance(top, dict) and top.get("title"):
             return str(top["title"]).strip()
+        candidates = report.get("candidates") or []
+        if candidates and isinstance(candidates[0], dict) and candidates[0].get("title"):
+            return str(candidates[0]["title"]).strip()
     except Exception:
         return ""
     return ""
