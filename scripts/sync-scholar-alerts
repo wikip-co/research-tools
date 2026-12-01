@@ -5,9 +5,46 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-source "$TOOLS_ROOT/auth-bootstrap"
+# Load local .env if present (without overriding caller-supplied env vars).
+if [[ -f "$TOOLS_ROOT/.env" ]]; then
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line="${raw_line#"${raw_line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == export\ * ]] && line="${line#export }"
+    [[ "$line" != *=* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    value="${value%\"}"
+    value="${value#\"}"
+    value="${value%\'}"
+    value="${value#\'}"
+    if [[ -n "$key" && ! -v "$key" ]]; then
+      export "$key=$value"
+    fi
+  done <"$TOOLS_ROOT/.env"
+fi
+
+# Prefer native gws auth (e.g. ~/.config/gws encrypted keyring) when already valid.
+# Fall back to Vault auth-bootstrap only if gws is not authenticated.
+gws_native_ready() {
+  command -v gws >/dev/null 2>&1 || return 1
+  local status_json
+  status_json="$(gws auth status 2>/dev/null || true)"
+  [[ "$status_json" == *'"token_valid": true'* || "$status_json" == *'"has_refresh_token": true'* ]]
+}
+
+if ! gws_native_ready; then
+  # shellcheck source=../auth-bootstrap
+  source "$TOOLS_ROOT/auth-bootstrap"
+fi
+
+default_db="$TOOLS_ROOT/runtime/gmail-reader/scholar-alerts.db"
+if [[ ! -f "$default_db" && -f "$TOOLS_ROOT/gmail-reader/data/scholar-alerts.db" ]]; then
+  default_db="$TOOLS_ROOT/gmail-reader/data/scholar-alerts.db"
+fi
 
 exec uv run --directory "$TOOLS_ROOT/gmail-reader" gmail-reader \
-  --db "${GMAIL_READER_DB:-$TOOLS_ROOT/gmail-reader/data/scholar-alerts.db}" \
+  --db "${GMAIL_READER_DB:-$default_db}" \
   sync --days-back "${GMAIL_SYNC_DAYS_BACK:-3}" \
-  --max-messages "${GMAIL_SYNC_MAX_MESSAGES:-100}"
+  --max-messages "${GMAIL_SYNC_MAX_MESSAGES:-100}" "$@"

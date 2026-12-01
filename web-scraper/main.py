@@ -1785,6 +1785,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "off", "force"],
         help="Cloudflare bypass via FlareSolverr: auto, off, or force.",
     )
+    parser.add_argument(
+        "--html-file",
+        help="Optional local HTML snapshot (e.g. captured via the browse tool) to extract instead of fetching over the network.",
+    )
     return parser
 
 
@@ -1794,12 +1798,31 @@ def main(argv: list[str] | None = None) -> int:
     output_path = args.output or args.legacy_output
 
     try:
-        data = scrape_article(
-            args.source,
-            agent_browser_mode=args.agent_browser_mode,
-            flaresolverr_mode=args.flaresolverr_mode,
-            scrapling_mode=args.scrapling_mode,
-        )
+        if getattr(args, "html_file", None):
+            html_path = Path(args.html_file).expanduser().resolve()
+            if not html_path.is_file():
+                raise FileNotFoundError(f"HTML snapshot not found: {html_path}")
+            html = html_path.read_text(encoding="utf-8", errors="replace")
+            data = extract_article_data(
+                args.source,
+                html,
+                retrieval_backend="browse_snapshot",
+                requested_url=args.source,
+            )
+            validate_requested_identity(data, args.source)
+            if has_fatal_extraction_issue(data):
+                raise RuntimeError(
+                    "Supplied HTML snapshot failed packet validation ("
+                    + ", ".join(extraction_issues(data))
+                    + ")"
+                )
+        else:
+            data = scrape_article(
+                args.source,
+                agent_browser_mode=args.agent_browser_mode,
+                flaresolverr_mode=args.flaresolverr_mode,
+                scrapling_mode=args.scrapling_mode,
+            )
         packet = markdown_packet(data)
 
         if output_path:

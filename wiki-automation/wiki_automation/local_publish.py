@@ -56,7 +56,7 @@ ALLOWED_EVIDENCE_SCOPES = {
 DOI_PATTERN = re.compile(r"^10\.\d{4,9}/[-._;()/:a-z0-9]+$", re.IGNORECASE)
 CRITIC_MODES = {"required", "advisory", "off"}
 PIPELINE_MODES = {"simple", "legacy"}
-COMPLETION_BACKENDS = {"local", "codex", "claude", "grok"}
+COMPLETION_BACKENDS = {"local", "codex", "claude", "grok", "agy"}
 CLAIM_POLICIES = {"integrated", "strict", "compendium"}
 ABSTRACT_MODES = {"full", "truncated", "omit"}
 CLAIM_KINDS = {"source_finding", "background_fact"}
@@ -65,7 +65,7 @@ MAX_SOURCE_REFERENCE_CONTEXT_CHARS = 60000
 MAX_CANDIDATE_CONTEXT_CHARS = 20000
 MAX_ALL_CANDIDATE_CONTEXT_CHARS = 80000
 MAX_DRAFT_OUTPUT_TOKENS = 10000
-SIMPLE_MAX_SOURCE_CONTEXT_CHARS = 55000
+SIMPLE_MAX_SOURCE_CONTEXT_CHARS = 75000
 SIMPLE_MAX_ALL_CANDIDATE_CONTEXT_CHARS = 20000
 SIMPLE_MAX_DRAFT_OUTPUT_TOKENS = 6000
 SIMPLE_OUTPUT_CONSTRAINT_REMINDERS = (
@@ -474,6 +474,7 @@ def simple_prompt_source_packet(packet: dict[str, Any]) -> dict[str, Any]:
     grouped: dict[str, list[dict[str, str]]] = {
         "abstract": [],
         "results": [],
+        "body": [],
         "conclusion": [],
         "introduction": [],
         "discussion": [],
@@ -500,6 +501,17 @@ def simple_prompt_source_packet(packet: dict[str, Any]) -> dict[str, Any]:
             normalized,
         ):
             explicit = "traditional"
+        elif re.search(
+            r"\b(?:materials?|methods?|methodology|experimental(?:\s+procedures?)?|study\s+design|patients?\s+and\s+methods?|animals?\s+and\s+methods?)\b",
+            normalized,
+        ):
+            inherited_group = ""
+            return ""
+        elif prompt_relevant_section(heading):
+            # Review papers and topical articles organize claims under property
+            # headings (e.g. Antimicrobial Activity, Wound Healing) rather than
+            # a literal Results heading. Retain them as substantive body sections.
+            explicit = "body"
         if explicit:
             inherited_group = explicit
             return explicit
@@ -518,12 +530,11 @@ def simple_prompt_source_packet(packet: dict[str, Any]) -> dict[str, Any]:
         if text:
             grouped[group].append({"heading": heading, "text": text})
 
-    # Reserve space for both direct outcomes and background/traditional uses.
-    # A long Results section must not consume the whole prompt before the
-    # Introduction is reached.
+    # Reserve space for direct outcomes, review body sections, and background/traditional uses.
     priority = (
         "abstract",
         "results",
+        "body",
         "traditional",
         "introduction",
         "conclusion",
@@ -532,10 +543,11 @@ def simple_prompt_source_packet(packet: dict[str, Any]) -> dict[str, Any]:
     group_budgets = {
         "abstract": 7_000,
         "results": 25_000,
+        "body": 25_000,
         "traditional": 5_000,
         "introduction": 10_000,
-        "conclusion": 3_000,
-        "discussion": 5_000,
+        "conclusion": 5_000,
+        "discussion": 6_000,
     }
     sections: list[dict[str, str]] = []
     used = 0
@@ -643,6 +655,76 @@ def phrase_in_text(phrase: str, text: str) -> bool:
         re.search(rf"(?:^|\s){re.escape(variant)}(?:$|\s)", normalized_text)
         for variant in variants
     )
+
+
+def extract_entity_aliases(packet: dict[str, Any], target_entity: str) -> list[str]:
+    """Deterministically extract abbreviations explicitly defined for target_entity in the paper.
+
+    Matches patterns such as `Tualang honey (TH)`, `alpha-lipoic acid (ALA)`,
+    or `virgin coconut oil (VCO)`. Only returns short uppercase/alphanumeric
+    abbreviations explicitly paired with the entity in parentheses.
+    """
+    entity = target_entity.strip()
+    if not entity:
+        return []
+    corpus = "\n".join(
+        str(packet.get(key) or "")
+        for key in ("title", "abstract", "body_markdown")
+        if packet.get(key)
+    )
+    if not corpus:
+        return []
+    # Allow optional trailing plural 's' and flexible whitespace/hyphens in entity
+    entity_words = [re.escape(part) for part in re.split(r"[\s\-]+", entity) if part]
+    if not entity_words:
+        return []
+    entity_pattern = r"[\s\-]+".join(entity_words) + r"s?"
+    # Case-insensitive match on entity name, case-sensitive uppercase acronym in parens
+    pattern_after = re.compile(
+        rf"(?i:\b{entity_pattern})\s*\(([A-Z][A-Za-z0-9\-]{{1,6}})\)"
+    )
+    pattern_before = re.compile(
+        rf"\b([A-Z][A-Za-z0-9\-]{{1,6}})\s*\((?i:{entity_pattern})\)"
+    )
+    forbidden = {"IN", "OR", "OF", "TO", "BY", "AS", "AT", "ON", "AN", "IF", "IS", "IT", "NO", "SO", "UP", "US", "WE"}
+    aliases: list[str] = []
+    seen: set[str] = set()
+    for regex in (pattern_after, pattern_before):
+        for match in regex.finditer(corpus):
+            abbr = match.group(1).strip()
+            upper_count = sum(1 for ch in abbr if ch.isupper())
+            if upper_count < 2 or abbr.upper() in forbidden:
+                continue
+            if abbr not in seen:
+                seen.add(abbr)
+                aliases.append(abbr)
+    return aliases
+
+
+def entity_mentioned_in_quote(
+    target_entity: str, quote: str, aliases: list[str]
+) -> bool:
+    """Return True if quote names target_entity or one of its paper-defined abbreviations."""
+    if phrase_in_text(target_entity, quote):
+        return True
+    for alias in aliases:
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", quote):
+            return True
+    return False
+
+
+def expand_entity_aliases(
+    quote: str, target_entity: str, aliases: list[str]
+) -> str:
+    """Expand paper-defined abbreviations in a quote to target_entity for similarity checks."""
+    expanded = quote
+    for alias in aliases:
+        expanded = re.sub(
+            rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])",
+            target_entity,
+            expanded,
+        )
+    return expanded
 
 
 def passage_is_mere_mention(target_entity: str, passage: str) -> bool:
@@ -1042,6 +1124,17 @@ def duplicate_identifiers(packet: dict[str, Any], source: str) -> list[str]:
         str(packet.get("requested_url") or "").strip(),
         source.strip(),
     ]
+    # Canonicalize PMC URLs across legacy ncbi.nlm.nih.gov/pmc and pmc.ncbi.nlm.nih.gov
+    for value in list(values):
+        pmc_match = re.search(
+            r"(?:pmc\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov/pmc)/articles/(PMC\d+)",
+            value,
+            re.IGNORECASE,
+        )
+        if pmc_match:
+            pmcid = pmc_match.group(1).upper()
+            values.append(f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/")
+            values.append(f"https://www.ncbi.nlm.nih.gov/pmc/articles/{pmcid}/")
     unique: list[str] = []
     seen: set[str] = set()
     for value in values:
@@ -1317,6 +1410,18 @@ class AgentCLIClient:
                 "--permission-mode",
                 "dontAsk",
                 "--no-session-persistence",
+            ]
+            if self.model:
+                command.extend(["--model", self.model])
+            return command
+        if self.backend == "agy":
+            command = [
+                binary,
+                "--print",
+                "--output-format",
+                "text",
+                "--sandbox",
+                "--disable-slash-commands",
             ]
             if self.model:
                 command.extend(["--model", self.model])
@@ -1861,6 +1966,9 @@ def validate_simple_draft_plan(
         seen_sections.add(section_key)
 
         target_entity = str(proposal.get("target_entity") or "").strip()
+        entity_aliases = (
+            extract_entity_aliases(packet, target_entity) if target_entity else []
+        )
         if not target_entity:
             issues.append(f"{prefix}_missing_target_entity")
         identity_metadata = (
@@ -1934,7 +2042,7 @@ def validate_simple_draft_plan(
             if not source_section_present(packet, summary_section):
                 issues.append(f"{prefix}_section_summary_section_not_found")
             if target_entity and (
-                not phrase_in_text(target_entity, summary_quote)
+                not entity_mentioned_in_quote(target_entity, summary_quote, entity_aliases)
                 or not phrase_in_text(target_entity, summary_text)
             ):
                 issues.append(f"{prefix}_section_summary_entity_not_supported")
@@ -1961,8 +2069,19 @@ def validate_simple_draft_plan(
                 issues.append(f"{bullet_prefix}_invalid_text")
             if len(normalize_evidence(quote)) < 35 or not exact_source_passage(packet, quote):
                 issues.append(f"{bullet_prefix}_quote_not_in_source")
-            elif word_token_similarity(strip_scope_prefix(text, packet), quote) < 0.68:
-                issues.append(f"{bullet_prefix}_not_near_verbatim")
+            else:
+                stripped_text = strip_scope_prefix(text, packet)
+                expanded_quote = (
+                    expand_entity_aliases(quote, target_entity, entity_aliases)
+                    if entity_aliases and target_entity
+                    else quote
+                )
+                sim = max(
+                    word_token_similarity(stripped_text, quote),
+                    word_token_similarity(stripped_text, expanded_quote),
+                )
+                if sim < 0.68:
+                    issues.append(f"{bullet_prefix}_not_near_verbatim")
             if claim_kind not in CLAIM_KINDS:
                 issues.append(f"{bullet_prefix}_invalid_claim_kind")
             if scope not in ALLOWED_EVIDENCE_SCOPES:
@@ -1987,7 +2106,7 @@ def validate_simple_draft_plan(
                 if source_is_preclinical(packet) and scope not in {"animal", "composition"}:
                     issues.append(f"{bullet_prefix}_source_finding_scope_must_be_animal")
             if target_entity and (
-                not phrase_in_text(target_entity, quote)
+                not entity_mentioned_in_quote(target_entity, quote, entity_aliases)
                 or not phrase_in_text(target_entity, text)
                 or passage_is_mere_mention(target_entity, quote)
             ):
@@ -2227,16 +2346,34 @@ def normalize_simple_draft_plan(
 
     actions: list[dict[str, Any]] = []
     for target_index, proposal in enumerate(plan_target_proposals(plan)):
+        target_entity = str(proposal.get("target_entity") or "").strip()
+        entity_aliases = (
+            extract_entity_aliases(packet, target_entity) if target_entity else []
+        )
+        # Drop empty placeholder section_summary dicts cleanly before validation.
+        raw_summary = proposal.get("section_summary")
+        if isinstance(raw_summary, dict) and not any(
+            str(raw_summary.get(k) or "").strip()
+            for k in ("text", "source_quote", "source_section")
+        ):
+            proposal.pop("section_summary", None)
+            actions.append(
+                {
+                    "target_index": target_index,
+                    "action": "dropped_empty_section_summary",
+                }
+            )
         if normalize_evidence(str(proposal.get("heading") or "")).endswith(
             "healing properties"
         ):
             summary = proposal.get("section_summary")
-            target_entity = str(proposal.get("target_entity") or "")
             candidate = next(
                 (
                     item
                     for item in section_summary_candidates(packet)
-                    if phrase_in_text(target_entity, item.get("source_quote") or "")
+                    if entity_mentioned_in_quote(
+                        target_entity, item.get("source_quote") or "", entity_aliases
+                    )
                 ),
                 None,
             )
@@ -2331,17 +2468,29 @@ def normalize_simple_draft_plan(
                 )
 
             text = str(item.get("text") or "").strip()
-            cleaned_text = simple_bullet_text_from_quote(quote)
+            expanded_quote = (
+                expand_entity_aliases(quote, target_entity, entity_aliases)
+                if entity_aliases and target_entity
+                else quote
+            )
+            cleaned_text = simple_bullet_text_from_quote(expanded_quote)
             text_is_safe = bool(text and not text.startswith("-") and "[^" not in text)
             if text_is_safe:
                 safe_text = simple_bullet_text_from_quote(text)
-                text_is_safe = word_token_similarity(
-                    strip_scope_prefix(safe_text, packet), quote
-                ) >= 0.68
+                stripped_safe = strip_scope_prefix(safe_text, packet)
+                sim = max(
+                    word_token_similarity(stripped_safe, quote),
+                    word_token_similarity(stripped_safe, expanded_quote),
+                )
+                text_is_safe = sim >= 0.68
             else:
                 safe_text = ""
             if not text_is_safe:
-                if not cleaned_text or word_token_similarity(cleaned_text, quote) < 0.68:
+                cleaned_sim = max(
+                    word_token_similarity(cleaned_text, quote),
+                    word_token_similarity(cleaned_text, expanded_quote),
+                )
+                if not cleaned_text or cleaned_sim < 0.68:
                     actions.append(
                         {
                             **location,
@@ -3194,6 +3343,29 @@ def publishing_policy() -> dict[str, Any]:
         if digest != document["sha256"]:
             raise ValueError(f"Publishing policy integrity failure: {key}")
     return policy
+
+
+def load_local_research_skill(
+    skill_path: Path | None = None,
+) -> tuple[str, str, str]:
+    """Load the distilled local research skill text, resolved path, and SHA-256."""
+    configured = os.environ.get("LOCAL_RESEARCH_SKILL_PATH", "").strip()
+    path = (
+        skill_path.expanduser().resolve()
+        if skill_path is not None
+        else (
+            Path(configured).expanduser().resolve()
+            if configured
+            else Path(__file__).with_name("local_research_skill.md")
+        )
+    )
+    if not path.is_file():
+        return "", "", ""
+    content = path.read_text(encoding="utf-8").strip()
+    if not content:
+        return "", str(path), ""
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    return content, str(path), digest
 
 
 def style_context(tools_root: Path) -> str:
@@ -4455,6 +4627,12 @@ def run_local_publish(
     abstract_mode: str = "full",
     pipeline: str = "legacy",
     allow_duplicate_pr: bool = False,
+    archive_proton: bool = False,
+    archive_root: Path | None = None,
+    html2svg_mode: str = "auto",
+    html2svg_format: str = "svg",
+    skill_path: Path | None = None,
+    preloaded_packet: dict[str, Any] | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     # Imported lazily to keep the pure validators independently testable.
@@ -4525,6 +4703,10 @@ def run_local_publish(
     base_snapshot_temp: tempfile.TemporaryDirectory[str] | None = None
     client: LocalLLMClient | AgentCLIClient | None = None
     duplicate: dict[str, Any] | None = None
+    skill_text, resolved_skill_path, skill_sha256 = (
+        load_local_research_skill(skill_path) if pipeline == "simple" else ("", "", "")
+    )
+    archive_record: dict[str, Any] | None = None
 
     def finish(report: dict[str, Any]) -> dict[str, Any]:
         completed_at = datetime.now(timezone.utc)
@@ -4575,6 +4757,8 @@ def run_local_publish(
                     "tools_worktree": git_worktree_provenance(tools_root),
                     "content_base_ref": base_ref,
                     "content_base_revision": git_revision(content_repo, base_ref),
+                    "skill_path": resolved_skill_path,
+                    "skill_sha256": skill_sha256,
                     "options": {
                         "alert_name": alert_name,
                         "max_candidates": max_candidates,
@@ -4586,6 +4770,7 @@ def run_local_publish(
                         "domain": domain,
                         "publish": publish,
                         "passive_worker": passive_worker,
+                        "archive_proton": archive_proton,
                     },
                 },
             }
@@ -4645,16 +4830,21 @@ def run_local_publish(
 
     if progress:
         progress("scraping")
-    try:
-        packet = scrape_source_packet(source, scrape_markdown)
-    except Exception as exc:
-        return finish(
-            {
-                "status": "needs_review",
-                "reason": "source_retrieval_failed",
-                "retrieval_error": str(exc)[:4000],
-            }
-        )
+    if preloaded_packet is not None:
+        packet = json.loads(json.dumps(preloaded_packet))
+        if packet.get("body_markdown"):
+            scrape_markdown.write_text(str(packet["body_markdown"]), encoding="utf-8")
+    else:
+        try:
+            packet = scrape_source_packet(source, scrape_markdown)
+        except Exception as exc:
+            return finish(
+                {
+                    "status": "needs_review",
+                    "reason": "source_retrieval_failed",
+                    "retrieval_error": str(exc)[:4000],
+                }
+            )
     packet_validation = validate_source_packet(packet)
     if not packet_validation.ok:
         report = {
@@ -4809,6 +4999,7 @@ def run_local_publish(
             else "You are a conservative research publishing planner. Follow the supplied style guides and JSON contract exactly.\n\n"
         )
         + style_context(tools_root)
+        + (f"\n\nLOCAL RESEARCH SKILL:\n{skill_text}" if skill_text else "")
     )
     plan: dict[str, Any] = {}
     deterministic = ValidationResult(False, ["draft_not_attempted"])
@@ -5263,6 +5454,41 @@ def run_local_publish(
     if callable(close_client):
         close_client()
 
+    # Preserve source material (PDF or html2svg vector capture) and upload to
+    # Proton Drive BEFORE rendering Markdown footnotes so **Copy:** links are included.
+    if archive_proton:
+        from .archive import capture_source_archive, upload_archive_to_proton_drive
+
+        resolved_archive_root = (
+            archive_root
+            if archive_root is not None
+            else (tools_root / "runtime" / "archives")
+        )
+        try:
+            captured = capture_source_archive(
+                source,
+                archive_root=resolved_archive_root,
+                packet=packet,
+                html2svg_mode=html2svg_mode,
+                html2svg_format=html2svg_format,
+            )
+            year_subdir = datetime.now(timezone.utc).strftime("%Y")
+            proton_res = upload_archive_to_proton_drive(
+                Path(captured["archive_path"]),
+                subdir=year_subdir,
+                create_public_url=True,
+            )
+            archive_record = {"capture": captured, "proton": proton_res}
+            public_url = str(proton_res.get("public_url") or "").strip()
+            if public_url:
+                existing_urls = list(packet.get("archive_urls") or [])
+                if public_url not in existing_urls:
+                    existing_urls.insert(0, public_url)
+                packet["archive_urls"] = existing_urls
+        except Exception as exc:
+            archive_record = {"error": str(exc)[:2000]}
+        report["archive"] = archive_record
+
     if publication_enabled and progress:
         progress("publishing")
     runtime_root = tools_root / "runtime" / "local-publisher"
@@ -5427,5 +5653,5 @@ def run_local_publish(
 def configured_client_values() -> tuple[str, str]:
     return (
         os.environ.get("LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1"),
-        os.environ.get("LOCAL_LLM_MODEL", "qwen3.8-27b-q8_0-mtp"),
+        os.environ.get("LOCAL_LLM_MODEL", "qwen3.8-flash-next-ud-q4_k_xl-mtp"),
     )

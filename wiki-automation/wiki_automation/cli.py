@@ -1765,18 +1765,79 @@ def check_duplicate_paper(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def archive_source_command(args: argparse.Namespace) -> dict[str, Any]:
-    metadata = archive_source_material(
+    from .archive import capture_source_archive, upload_archive_to_proton_drive
+
+    archive_root = Path(args.archive_root).expanduser().resolve()
+    metadata = capture_source_archive(
         args.source,
-        root=Path(args.archive_root).expanduser().resolve(),
+        archive_root=archive_root,
+        html2svg_mode=getattr(args, "html2svg_mode", "auto"),
+        html2svg_format=getattr(args, "html2svg_format", "svg"),
+    )
+    proton_result = None
+    if getattr(args, "proton_drive", False):
+        year_subdir = datetime.now(timezone.utc).strftime("%Y")
+        proton_result = upload_archive_to_proton_drive(
+            Path(metadata["archive_path"]),
+            subdir=year_subdir,
+            create_public_url=not getattr(args, "no_public_url", False),
+        )
+    recorded_location = (
+        str(proton_result.get("public_url") or "")
+        if isinstance(proton_result, dict) and proton_result.get("public_url")
+        else metadata["archive_path"]
     )
     paper_state = attach_archived_source_state(
         args.identifier or args.source,
-        metadata["archive_path"],
+        recorded_location,
     )
     return {
         "archive": metadata,
+        "proton": proton_result,
         "paper_state": paper_state,
     }
+
+
+def pr_revise_command(args: argparse.Namespace) -> dict[str, Any]:
+    from .pr_revise import list_pending_revision_prs, run_pr_revision
+
+    if getattr(args, "list_pending", False):
+        return {
+            "repo": args.repo,
+            "pending": list_pending_revision_prs(
+                content_repo=REPO_ROOT,
+                repo_slug=args.repo,
+            ),
+        }
+    if not args.pr:
+        raise ValueError("Provide --pr <number> or --list-pending")
+    return run_pr_revision(
+        pr_number=args.pr,
+        content_repo=REPO_ROOT,
+        tools_root=AGENT_TOOLS_ROOT,
+        backend=args.backend,
+        model=args.model,
+        instruction=args.instruction,
+        repo_slug=args.repo,
+        publish=args.publish,
+    )
+
+
+def distill_pr_command(args: argparse.Namespace) -> dict[str, Any]:
+    from .skill_distill import run_skill_distill
+
+    return run_skill_distill(
+        pr_number=args.pr,
+        content_repo=REPO_ROOT,
+        tools_root=AGENT_TOOLS_ROOT,
+        teacher_backend=args.backend,
+        teacher_model=args.model,
+        trials=args.trials,
+        promote=args.promote,
+        allow_unmerged=args.allow_unmerged,
+        repo_slug=args.repo,
+        trace_path=Path(args.trace).expanduser().resolve() if args.trace else None,
+    )
 
 
 def ingest_paper(args: argparse.Namespace) -> dict[str, Any]:
@@ -1881,6 +1942,10 @@ def local_publish_command(args: argparse.Namespace) -> dict[str, Any]:
     def progress(state: str) -> None:
         print(json.dumps({"local_publish_progress": state}), file=sys.stderr, flush=True)
 
+    archive_proton = bool(
+        getattr(args, "archive_proton", False)
+        or os.environ.get("LOCAL_PUBLISH_ARCHIVE_PROTON", "").strip() in {"1", "true", "yes"}
+    )
     result = run_local_publish(
         source=args.source,
         alert_name=args.alert_name,
@@ -1902,6 +1967,11 @@ def local_publish_command(args: argparse.Namespace) -> dict[str, Any]:
         abstract_mode=args.abstract_mode,
         pipeline=args.pipeline,
         allow_duplicate_pr=args.allow_duplicate_pr,
+        archive_proton=archive_proton,
+        archive_root=Path(args.archive_root).expanduser().resolve() if getattr(args, "archive_root", None) else None,
+        html2svg_mode=getattr(args, "html2svg_mode", "auto"),
+        html2svg_format=getattr(args, "html2svg_format", "svg"),
+        skill_path=Path(args.skill_path).expanduser().resolve() if getattr(args, "skill_path", None) else None,
         progress=progress,
     )
     candidates = result.get("candidates") or []
@@ -1916,6 +1986,7 @@ def local_publish_command(args: argparse.Namespace) -> dict[str, Any]:
         "branch": result.get("branch"),
         "commit": result.get("commit"),
         "pr_url": result.get("pr_url"),
+        "archive": result.get("archive"),
         "packet_validation": result.get("packet_validation"),
         "plan_validation": result.get("plan_validation"),
         "rendered_validation": result.get("rendered_validation"),
@@ -2642,6 +2713,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_ARCHIVE_DIR),
         help="Root directory for archived source material.",
     )
+    archive_parser.add_argument(
+        "--proton-drive",
+        action="store_true",
+        help="Upload the archived PDF/SVG to Proton Drive and generate a public viewer share link.",
+    )
+    archive_parser.add_argument(
+        "--no-public-url",
+        action="store_true",
+        help="Upload to Proton Drive without creating a public share URL.",
+    )
+    archive_parser.add_argument(
+        "--html2svg-mode",
+        choices=["auto", "off"],
+        default="auto",
+        help="Use fathyb/html2svg Docker image when native PDF capture is unavailable.",
+    )
+    archive_parser.add_argument(
+        "--html2svg-format",
+        choices=["svg", "pdf"],
+        default="svg",
+        help="Output format for html2svg capture (svg or pdf).",
+    )
 
     ingest_parser = subparsers.add_parser(
         "ingest-paper",
@@ -2710,7 +2803,7 @@ def build_parser() -> argparse.ArgumentParser:
     local_publish_parser.add_argument("--base-url", default="", help="OpenAI-compatible llama.cpp /v1 base URL.")
     local_publish_parser.add_argument(
         "--backend",
-        choices=["local", "codex", "claude", "grok"],
+        choices=["local", "codex", "claude", "grok", "agy"],
         default="local",
         help="Draft backend; local llama.cpp is the default. Frontier agents run read-only and return only the JSON plan.",
     )
@@ -2771,6 +2864,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-duplicate-pr",
         action="store_true",
         help="With --publish, retain duplicate evidence but allow a separate draft PR for side-by-side comparison.",
+    )
+    local_publish_parser.add_argument(
+        "--archive-proton",
+        action="store_true",
+        help="Archive source material (PDF or html2svg SVG), upload to Proton Drive, and link the public viewer URL in **Copy:**.",
+    )
+    local_publish_parser.add_argument(
+        "--archive-root",
+        default="",
+        help="Optional root directory for local source archives.",
+    )
+    local_publish_parser.add_argument(
+        "--html2svg-mode",
+        choices=["auto", "off"],
+        default="auto",
+        help="Use fathyb/html2svg Docker image when native PDF is unavailable.",
+    )
+    local_publish_parser.add_argument(
+        "--html2svg-format",
+        choices=["svg", "pdf"],
+        default="svg",
+        help="Output format for html2svg fallback (svg or pdf).",
+    )
+    local_publish_parser.add_argument(
+        "--skill-path",
+        default="",
+        help="Optional override path for the distilled local research skill file.",
     )
 
     enqueue_local_parser = subparsers.add_parser(
@@ -2885,6 +3005,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Specific repo-relative article path to include. Repeatable.",
     )
 
+    pr_revise_parser = subparsers.add_parser(
+        "pr-revise",
+        help="Revise an open content PR using a frontier harness (codex, agy, or claude) to address GitHub review comments.",
+    )
+    pr_revise_parser.add_argument("--pr", type=int, default=0, help="Pull request number in wikip-co/content.")
+    pr_revise_parser.add_argument("--list-pending", action="store_true", help="List open PRs awaiting revision.")
+    pr_revise_parser.add_argument("--backend", choices=["codex", "agy", "claude"], default="codex")
+    pr_revise_parser.add_argument("--model", default="", help="Optional model override for the frontier harness.")
+    pr_revise_parser.add_argument("--instruction", default="", help="Optional additional operator instruction.")
+    pr_revise_parser.add_argument("--repo", default="wikip-co/content", help="GitHub repository slug.")
+    pr_revise_parser.add_argument("--publish", action="store_true", help="Commit, push, and comment on the PR after validation.")
+
+    distill_pr_parser = subparsers.add_parser(
+        "distill-pr",
+        help="Distill lessons from a merged PR revision into the local model skill and verify with local student trials.",
+    )
+    distill_pr_parser.add_argument("--pr", type=int, required=True, help="Merged pull request number to distill.")
+    distill_pr_parser.add_argument("--backend", choices=["codex", "agy", "claude"], default="codex", help="Frontier teacher backend.")
+    distill_pr_parser.add_argument("--model", default="", help="Optional teacher model override.")
+    distill_pr_parser.add_argument("--trials", type=int, default=1, help="Number of clean local student trials to run.")
+    distill_pr_parser.add_argument("--promote", action="store_true", help="Promote the candidate skill if trials validate and match/improve.")
+    distill_pr_parser.add_argument("--allow-unmerged", action="store_true", help="Allow distilling from an unmerged PR for offline testing.")
+    distill_pr_parser.add_argument("--repo", default="wikip-co/content", help="GitHub repository slug.")
+    distill_pr_parser.add_argument("--trace", default="", help="Optional explicit RevisionTrace JSON path.")
+
     return parser
 
 
@@ -2954,6 +3099,10 @@ def main(argv: list[str] | None = None) -> int:
             result = open_pull_request(args)
         elif args.command == "publish-pr":
             result = publish_pull_request(args)
+        elif args.command == "pr-revise":
+            result = pr_revise_command(args)
+        elif args.command == "distill-pr":
+            result = distill_pr_command(args)
         else:
             parser.error(f"Unsupported command: {args.command}")
             return 1

@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from wiki_automation.archive import (
+    candidate_pdf_urls,
+    capture_source_archive,
+    upload_archive_to_proton_drive,
+)
+from wiki_automation.local_publish import (
+    duplicate_identifiers,
+    entity_mentioned_in_quote,
+    expand_entity_aliases,
+    extract_entity_aliases,
+    load_local_research_skill,
+    normalize_simple_draft_plan,
+    simple_prompt_source_packet,
+    validate_simple_draft_plan,
+)
+from wiki_automation.pr_revise import extract_source_url_from_pr_body
+from wiki_automation.skill_distill import apply_lesson_to_skill
+
+
+class PipelineV2Tests(unittest.TestCase):
+    def test_extract_entity_aliases_handles_paper_defined_abbreviation(self) -> None:
+        packet = {
+            "title": "Review of the Medicinal Effects of Tualang Honey",
+            "abstract": "Tualang honey (TH) is a Malaysian multifloral jungle honey. Findings thus far show that, TH has antimicrobial and wound-healing attributes.",
+            "body_markdown": "## Abstract\n\nTualang honey (TH) is a Malaysian honey.\n\n## Conclusion\n\nTH shows bactericidal and bacteriostatic activity against gram-positive and gram-negative bacteria.",
+        }
+        aliases = extract_entity_aliases(packet, "Tualang Honey")
+        self.assertIn("TH", aliases)
+        quote = "TH shows bactericidal and bacteriostatic activity against gram-positive and gram-negative bacteria."
+        self.assertTrue(entity_mentioned_in_quote("Tualang Honey", quote, aliases))
+        expanded = expand_entity_aliases(quote, "Tualang Honey", aliases)
+        self.assertIn("Tualang Honey shows bactericidal", expanded)
+
+    def test_simple_validator_accepts_paper_abbreviation_in_quote_with_expanded_text(self) -> None:
+        packet = {
+            "title": "Review of Tualang Honey",
+            "url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC3743976/",
+            "study_type": "Review",
+            "abstract": "Tualang honey (TH) is a Malaysian multifloral jungle honey.",
+            "body_markdown": (
+                "## Abstract\n\nTualang honey (TH) is a Malaysian multifloral jungle honey.\n\n"
+                "## Antimicrobial Activity\n\n"
+                "TH shows bactericidal and bacteriostatic activity against a number of gram-positive and gram-negative bacteria.\n"
+            ),
+        }
+        plan = {
+            "decision": "publish_changes",
+            "study_type": "Review",
+            "target_proposals": [
+                {
+                    "operation": "append_existing",
+                    "target_path": "Natural Healing/Bee Products/tualang-honey.md",
+                    "target_entity": "Tualang Honey",
+                    "heading": "## Healing Properties",
+                    "rationale": "Direct review findings for Tualang Honey.",
+                    "section_summary": {"text": "", "source_quote": "", "source_section": ""},
+                    "bullets": [
+                        {
+                            "text": "Tualang honey shows bactericidal and bacteriostatic activity against a number of gram-positive and gram-negative bacteria.",
+                            "source_quote": "TH shows bactericidal and bacteriostatic activity against a number of gram-positive and gram-negative bacteria.",
+                            "source_section": "Antimicrobial Activity",
+                            "claim_kind": "source_finding",
+                            "evidence_scope": "review_summary",
+                            "subsection": "Antimicrobial",
+                        }
+                    ],
+                }
+            ],
+        }
+        actions = normalize_simple_draft_plan(plan, packet=packet)
+        self.assertTrue(any(a["action"] == "dropped_empty_section_summary" for a in actions))
+        self.assertNotIn("section_summary", plan["target_proposals"][0])
+        result = validate_simple_draft_plan(
+            plan,
+            packet=packet,
+            candidate_paths={"Natural Healing/Bee Products/tualang-honey.md"},
+            candidate_metadata={"Natural Healing/Bee Products/tualang-honey.md": {"title": "Tualang Honey"}},
+            existing_paths={"Natural Healing/Bee Products/tualang-honey.md"},
+            domain="Natural Healing",
+        )
+        self.assertTrue(result.ok, f"Unexpected issues: {result.issues}")
+
+    def test_simple_prompt_source_packet_retains_review_body_sections_and_skips_methods(self) -> None:
+        packet = {
+            "title": "Medicinal Review",
+            "body_markdown": (
+                "## Abstract\n\nAbstract text.\n\n"
+                "## Materials and Methods\n\nAssay buffer details.\n\n"
+                "## Antimicrobial Activity\n\nSubstantive review finding about antimicrobial activity.\n\n"
+                "## Wound Healing\n\nSubstantive review finding about wound healing.\n\n"
+                "## References\n\n1. Ref one.\n"
+            ),
+        }
+        prompt_pkt = simple_prompt_source_packet(packet)
+        headings = [s["heading"] for s in prompt_pkt["claim_sections"]]
+        self.assertIn("Antimicrobial Activity", headings)
+        self.assertIn("Wound Healing", headings)
+        self.assertNotIn("Materials and Methods", headings)
+        self.assertNotIn("References", headings)
+
+    def test_duplicate_identifiers_canonicalizes_pmc_urls(self) -> None:
+        ids = duplicate_identifiers(
+            {"url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC3743976/"},
+            "https://pmc.ncbi.nlm.nih.gov/articles/PMC3743976/",
+        )
+        self.assertIn("https://www.ncbi.nlm.nih.gov/pmc/articles/PMC3743976/", ids)
+        self.assertIn("https://pmc.ncbi.nlm.nih.gov/articles/PMC3743976/", ids)
+
+    def test_local_research_skill_loads(self) -> None:
+        text, path, digest = load_local_research_skill()
+        self.assertTrue(len(text) > 100)
+        self.assertTrue(path.endswith("local_research_skill.md"))
+        self.assertEqual(len(digest), 64)
+
+    def test_candidate_pdf_urls_detects_pmc_and_mdpi(self) -> None:
+        pmc_urls = candidate_pdf_urls(
+            "https://pmc.ncbi.nlm.nih.gov/articles/PMC123456/",
+            {"url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC123456/"},
+        )
+        self.assertIn("https://pmc.ncbi.nlm.nih.gov/articles/PMC123456/pdf/", pmc_urls)
+        mdpi_urls = candidate_pdf_urls(
+            "https://www.mdpi.com/2072-6643/16/1/10",
+            {"url": "https://www.mdpi.com/2072-6643/16/1/10"},
+        )
+        self.assertIn("https://www.mdpi.com/2072-6643/16/1/10/pdf", mdpi_urls)
+
+    def test_capture_source_archive_local_file_and_mocked_proton_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "paper.pdf"
+            src.write_bytes(b"%PDF-1.4\n" + b"0" * 2048)
+            archive_root = Path(tmp) / "archives"
+            meta = capture_source_archive(str(src), archive_root=archive_root, packet={"title": "Test Paper"})
+            self.assertEqual(meta["capture_method"], "local_copy")
+            self.assertEqual(meta["archive_kind"], "pdf")
+            self.assertTrue(Path(meta["archive_path"]).is_file())
+
+            fake_cli = Path(tmp) / "proton-drive"
+            fake_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_cli.chmod(0o755)
+
+            class FakeProc:
+                def __init__(self, stdout: str) -> None:
+                    self.returncode = 0
+                    self.stdout = stdout
+                    self.stderr = ""
+
+            with patch("wiki_automation.archive._run_proton") as mock_run:
+                mock_run.side_effect = [
+                    FakeProc("{}"),  # create-folder
+                    FakeProc('{"ok": true}'),  # upload
+                    FakeProc('{"url": "https://drive.proton.me/urls/TEST123#abc"}'),  # set-url
+                ]
+                res = upload_archive_to_proton_drive(
+                    Path(meta["archive_path"]),
+                    subdir="2026",
+                    proton_cli=str(fake_cli),
+                )
+                self.assertTrue(res["uploaded"])
+                self.assertEqual(res["public_url"], "https://drive.proton.me/urls/TEST123#abc")
+
+    def test_pr_revise_and_skill_distill_helpers(self) -> None:
+        url = extract_source_url_from_pr_body("Local update.\n\nSource: https://pmc.ncbi.nlm.nih.gov/articles/PMC999/\n")
+        self.assertEqual(url, "https://pmc.ncbi.nlm.nih.gov/articles/PMC999/")
+        skill, _, _ = load_local_research_skill()
+        updated = apply_lesson_to_skill(skill, 42, "Preserve quantitative p-values", "- Always retain p-values.")
+        self.assertIn("PR #42", updated)
+        self.assertIn("Always retain p-values.", updated)
+
+
+if __name__ == "__main__":
+    unittest.main()

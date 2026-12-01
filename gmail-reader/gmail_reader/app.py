@@ -1326,16 +1326,38 @@ def upsert_articles(
     return inserted, selected, review
 
 
-def sync_messages(db_path: Path, days_back: int, after: str | None, before: str | None, max_messages: int | None, base_query: str) -> dict[str, Any]:
+def sync_messages(
+    db_path: Path,
+    days_back: int,
+    after: str | None,
+    before: str | None,
+    max_messages: int | None,
+    base_query: str,
+    *,
+    skip_existing: bool = True,
+) -> dict[str, Any]:
     conn = ensure_db(db_path)
     effective_after, effective_before = compute_window(days_back, after, before)
     query = gmail_query(base_query, effective_after, effective_before)
     message_refs = list_message_ids(query, max_messages)
 
+    existing_ids: set[str] = set()
+    if skip_existing and message_refs:
+        candidate_ids = [ref["id"] for ref in message_refs if ref.get("id")]
+        for start in range(0, len(candidate_ids), 500):
+            chunk = candidate_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT message_id FROM messages WHERE message_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            existing_ids.update(row["message_id"] for row in rows)
+
     summary = {
         "db_path": str(db_path),
         "query": query,
         "message_count": 0,
+        "skipped_existing_count": 0,
         "article_count": 0,
         "selected_count": 0,
         "review_count": 0,
@@ -1343,6 +1365,9 @@ def sync_messages(db_path: Path, days_back: int, after: str | None, before: str 
     }
 
     for ref in message_refs:
+        if skip_existing and ref.get("id") in existing_ids:
+            summary["skipped_existing_count"] += 1
+            continue
         message = get_message(ref["id"])
         payload = message.get("payload", {})
         headers = header_map(payload)
@@ -1438,16 +1463,20 @@ def mark_article_processed(db_path: Path, article_url: str) -> dict[str, Any]:
     paper_key, canonical_url, normalized_doi, normalized_pmid = paper_identity("", article_url, article_url, "")
     cur = None
     if normalized_doi or normalized_pmid or canonical_url:
+        clauses = ["paper_key = ?"]
+        lookup_params: list[Any] = [paper_key]
+        if canonical_url:
+            clauses.append("canonical_url = ?")
+            lookup_params.append(canonical_url)
+        if normalized_doi:
+            clauses.append("doi = ?")
+            lookup_params.append(normalized_doi)
+        if normalized_pmid:
+            clauses.append("pmid = ?")
+            lookup_params.append(normalized_pmid)
         paper_row = conn.execute(
-            """
-            SELECT paper_key FROM papers
-            WHERE paper_key = ?
-               OR canonical_url = ?
-               OR doi = ?
-               OR pmid = ?
-            LIMIT 1
-            """,
-            (paper_key, canonical_url, normalized_doi, normalized_pmid),
+            f"SELECT paper_key FROM papers WHERE {' OR '.join(clauses)} LIMIT 1",
+            lookup_params,
         ).fetchone()
         if paper_row:
             cur = conn.execute(
