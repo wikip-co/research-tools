@@ -2163,14 +2163,23 @@ def local_worker_command(args: argparse.Namespace) -> dict[str, Any]:
                 progress=progress,
             )
             status = str(report.get("status") or "needs_review")
-            terminal_state = {
-                "duplicate": "duplicate",
-                "needs_review": "needs_review",
-                "pr_open": "pr_open",
-                "validated_draft": "validated",
-            }.get(status, "needs_review")
+            reason = str(report.get("reason") or "")
+            retrieval_error = str(report.get("retrieval_error") or "")
+            if status == "needs_review" and reason == "source_retrieval_failed":
+                terminal_state = (
+                    "retry"
+                    if int(job["attempt_count"]) < int(job["max_attempts"])
+                    else "failed"
+                )
+            else:
+                terminal_state = {
+                    "duplicate": "duplicate",
+                    "needs_review": "needs_review",
+                    "pr_open": "pr_open",
+                    "validated_draft": "validated",
+                }.get(status, "needs_review")
             summary = {
-                "status": status,
+                "status": terminal_state if reason == "source_retrieval_failed" else status,
                 "reason": report.get("reason"),
                 "report_path": report.get("report_path"),
                 "diff_path": report.get("diff_path"),
@@ -2187,6 +2196,7 @@ def local_worker_command(args: argparse.Namespace) -> dict[str, Any]:
                 branch=str(report.get("branch") or ""),
                 commit=str(report.get("commit") or ""),
                 pr=str(report.get("pr_url") or ""),
+                error=(retrieval_error or reason)[:4000] if reason == "source_retrieval_failed" else "",
                 result_json=json.dumps(summary),
                 run_id=str(report.get("run_id") or ""),
             )
