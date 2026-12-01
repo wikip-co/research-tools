@@ -2605,8 +2605,56 @@ def normalize_simple_draft_plan(
     return actions
 
 
+def _is_empty_footnote_stub(block_body: str) -> bool:
+    """Detect legacy Obsidian/wiki template footnote stubs with blank Title/Publication."""
+    normalized = " ".join(block_body.split())
+    has_blank_title = bool(re.search(r"\*\*Title:\*\*\s*(?:\[\s*\]\(\s*\)|<br>|$)", normalized))
+    has_blank_pub = bool(re.search(r"\*\*Publication:\*\*\s*(?:\[\s*\]\(\s*\)|<br>|$)", normalized))
+    has_real_doi_or_url = bool(
+        re.search(r"https?://(?!ipfs\.io/ipfs/\)|cloudflare-ipfs\.com/ipfs/\))[^\s)]+", normalized)
+    )
+    return has_blank_title and has_blank_pub and not has_real_doi_or_url
+
+
+def _unreferenced_empty_footnote_numbers(markdown: str) -> set[int]:
+    """Return footnote numbers that are empty template stubs and unreferenced in body."""
+    visible = strip_html_comments(markdown)
+    # Remove footnote definitions before checking inline references
+    body_only = re.sub(r"(?ms)^\[\^\d+\]:.*?(?=^\[\^\d+\]:|\Z)", "", visible)
+    empty_nums: set[int] = set()
+    for match in re.finditer(r"(?ms)^\[\^(\d+)\]:(.*?)(?=^\[\^\d+\]:|\Z)", visible):
+        num = int(match.group(1))
+        if _is_empty_footnote_stub(match.group(2)) and f"[^{num}]" not in body_only:
+            empty_nums.add(num)
+    return empty_nums
+
+
+def _strip_empty_footnote_stubs(markdown: str) -> str:
+    """Remove unreferenced empty template footnote stubs (active and commented)."""
+    # Strip commented-out empty footnote template blocks
+    cleaned = re.sub(
+        r"(?ms)\n*<!--\s*\[\^\d+\]:.*?\*\*Title:\*\*\s*\[\s*\]\(\s*\).*?-->\s*",
+        "\n",
+        markdown,
+    )
+    empty_nums = _unreferenced_empty_footnote_numbers(cleaned)
+    for num in sorted(empty_nums, reverse=True):
+        cleaned = re.sub(
+            rf"(?ms)\n*^\[\^{num}\]:.*?(?=^\[\^\d+\]:|<!--|\Z)",
+            "\n",
+            cleaned,
+        )
+    return cleaned.rstrip() + "\n"
+
+
 def next_footnote_number(markdown: str) -> int:
-    numbers = [int(value) for value in re.findall(r"(?m)^\[\^(\d+)\]:", markdown)]
+    visible = strip_html_comments(markdown)
+    empty_stubs = _unreferenced_empty_footnote_numbers(markdown)
+    numbers = [
+        int(value)
+        for value in re.findall(r"(?m)^\[\^(\d+)\]:", visible)
+        if int(value) not in empty_stubs
+    ]
     return max(numbers, default=0) + 1
 
 
@@ -2634,7 +2682,22 @@ def insert_under_heading(
             if (candidate_level and candidate_level <= level) or is_reference:
                 end = index
                 break
+        # If we are inserting new subsection headings (e.g. `### ...`) under a `##`
+        # section and the tail of that section consists only of empty pre-existing
+        # placeholder headings (e.g. an empty `### Bone Health`), insert BEFORE the
+        # trailing empty heading(s) so new sections do not read as children of an empty stub.
         insertion = bullet_block.splitlines()
+        if insertion and heading_level(insertion[0]) == level + 1:
+            probe = end - 1
+            while probe > start:
+                while probe > start and not lines[probe].strip():
+                    probe -= 1
+                if probe > start and heading_level(lines[probe]) > level:
+                    # Confirmed empty trailing subheading with no content between it and `end`
+                    end = probe
+                    probe -= 1
+                else:
+                    break
         lines[end:end] = ([""] if end and lines[end - 1].strip() else []) + insertion + [""]
         return "\n".join(lines).rstrip() + "\n"
 
@@ -2925,6 +2988,8 @@ def apply_draft_plan(
     critic_findings: list[dict[str, Any]] | None = None,
 ) -> str:
     ref_num, already_defined = shared_source_reference(markdown, packet)
+    if not already_defined:
+        markdown = _strip_empty_footnote_stubs(markdown)
     by_bullet, target_level = indexed_critic_findings(critic_findings, len(plan["bullets"]))
 
     def item_lines(index: int, item: dict[str, Any]) -> list[str]:
@@ -2935,6 +3000,11 @@ def apply_draft_plan(
         for finding in by_bullet.get(index, []):
             lines.append(render_critic_annotation(finding))
         return lines
+
+    target_heading_str = str(plan["heading"]).strip()
+    target_heading_level = heading_level(target_heading_str) or 2
+    sub_heading_hashes = "#" * min(target_heading_level + 1, 6)
+    target_heading_label = normalize_evidence(re.sub(r"^#{1,6}\s+", "", target_heading_str))
 
     if grouped_rendering_enabled(plan):
         grouped: dict[str, list[int]] = {}
@@ -2965,8 +3035,22 @@ def apply_draft_plan(
                 ).lstrip()
             )
             block_lines.append("")
+        # Under a ### (or deeper) target heading, if there is only one subsection group
+        # whose title duplicates/refines the target heading itself (e.g. ### Osteoarthritis
+        # + Knee Osteoarthritis), omit the redundant nested heading rather than emitting
+        # an empty parent heading or same-level sibling. Otherwise nest strictly deeper.
+        omit_redundant_sub = (
+            target_heading_level >= 3
+            and len(order) == 1
+            and target_heading_label
+            and (
+                target_heading_label in normalize_evidence(order[0])
+                or normalize_evidence(order[0]) in target_heading_label
+            )
+        )
         for title in order:
-            block_lines.extend([f"### {title}", ""])
+            if not omit_redundant_sub:
+                block_lines.extend([f"{sub_heading_hashes} {title}", ""])
             for index in grouped[title]:
                 block_lines.extend(item_lines(index, plan["bullets"][index]))
             block_lines.append("")
@@ -2984,7 +3068,7 @@ def apply_draft_plan(
         bullets = "\n".join(bullet_lines)
     updated = insert_under_heading(
         markdown,
-        heading=str(plan["heading"]).strip(),
+        heading=target_heading_str,
         parent_heading=str(plan.get("parent_heading") or "").strip(),
         bullet_block=bullets,
     )
@@ -3094,6 +3178,51 @@ def inserted_section_lines(
     return inserted
 
 
+def rendered_heading_issues(original: str, updated: str) -> list[str]:
+    """Detect newly introduced empty headings or mis-nested sibling headings."""
+    issues: set[str] = set()
+    inserted = inserted_section_lines(original.splitlines(), updated.splitlines())
+    updated_lines = updated.splitlines()
+    # Build set of newly added heading lines (matched by content not present at same count before)
+    orig_headings: dict[str, int] = {}
+    for line in original.splitlines():
+        if heading_level(line):
+            orig_headings[line.strip()] = orig_headings.get(line.strip(), 0) + 1
+    inserted_headings: set[str] = set()
+    for line in inserted:
+        stripped = line.strip()
+        if heading_level(stripped):
+            if orig_headings.get(stripped, 0) > 0:
+                orig_headings[stripped] -= 1
+            else:
+                inserted_headings.add(stripped)
+    for idx, line in enumerate(updated_lines):
+        stripped = line.strip()
+        lvl = heading_level(stripped)
+        if not lvl or stripped not in inserted_headings:
+            continue
+        has_body = False
+        next_lvl = 0
+        for probe in range(idx + 1, len(updated_lines)):
+            p = updated_lines[probe].strip()
+            if not p or p.startswith("<!--"):
+                continue
+            if re.match(r"^\[\^\d+\]:", p):
+                break
+            p_lvl = heading_level(p)
+            if p_lvl:
+                next_lvl = p_lvl
+                break
+            has_body = True
+            break
+        if not has_body:
+            if next_lvl and next_lvl <= lvl:
+                issues.add(f"empty_added_heading:{stripped}")
+            elif not next_lvl:
+                issues.add(f"empty_added_heading:{stripped}")
+    return sorted(issues)
+
+
 def rendered_structure_issues(
     section_lines: list[str],
     packet: dict[str, Any],
@@ -3101,13 +3230,21 @@ def rendered_structure_issues(
 ) -> list[str]:
     """Structural rules for evidence-tier subsections under the target heading."""
     issues: set[str] = set()
+    target_lvl = heading_level(str(plan.get("heading") or "")) or 2
+    expected_sub_prefix = "#" * min(target_lvl + 1, 6) + " "
+    require_property_subsection = normalize_evidence(
+        str(plan.get("heading") or "")
+    ).endswith("healing properties")
     first_subsection_index: int | None = None
     for line_index, line in enumerate(section_lines):
-        if line.startswith("### "):
+        line_lvl = heading_level(line)
+        if line_lvl and line_lvl <= target_lvl:
+            issues.add("misnested_subsection_heading")
+        if line.startswith(expected_sub_prefix):
             if first_subsection_index is None:
                 first_subsection_index = line_index
         elif line.startswith("- "):
-            if first_subsection_index is None:
+            if require_property_subsection and first_subsection_index is None:
                 issues.add("bullet_outside_property_subsection")
             text = re.sub(r"\[\^\d+\]$", "", line[2:]).strip()
             if len(split_bullet_sentences(strip_scope_prefix(text, packet))) > 1:
@@ -3219,6 +3356,7 @@ def validate_rendered_markdown(
             issues.append("target_critic_annotation_missing")
     for anchor in dead_anchor_links(updated):
         issues.append(f"dead_anchor_link_{anchor}")
+    issues.extend(rendered_heading_issues(original, updated))
     added_lines = max(0, len(updated.splitlines()) - len(original.splitlines()))
     if added_lines > 160:
         issues.append("change_scope_too_large")

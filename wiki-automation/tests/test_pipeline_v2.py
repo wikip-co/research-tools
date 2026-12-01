@@ -241,6 +241,92 @@ class PipelineV2Tests(unittest.TestCase):
         self.assertEqual(len(plan["target_proposals"][0]["bullets"]), 1)
         self.assertTrue(any(a["action"] == "dropped_off_entity_bullet" for a in actions))
 
+    def test_rendered_heading_nesting_empty_stub_and_footnote_cleanup(self) -> None:
+        from wiki_automation.local_publish import (
+            apply_draft_plan,
+            rendered_heading_issues,
+            validate_rendered_markdown,
+        )
+
+        original = (
+            "---\ntitle: Curcumin\ntags:\n- Bone Health\n---\n\n"
+            "Curcumin is a polyphenolic compound.\n\n"
+            "## Healing Properties\n\n"
+            "### Bone Health\n\n"
+            "## Disease / Symptom Treatment\n\n"
+            "### Osteoporosis\n\n"
+            "Curcumin supports bone health.\n\n"
+            "[^1]: \n"
+            "**Title:** [ ]( )<br>\n"
+            "**Publication:** [ ]( )<br>\n"
+            "**Date:** <br>\n"
+            "**Copy:** [archive](https://ipfs.io/ipfs/), [archive-mirror](https://cloudflare-ipfs.com/ipfs/)\n\n"
+            "<!-- [^1]: \n"
+            "**Title:** [ ]( )<br>\n"
+            "**Publication:** [ ]( )<br>\n"
+            " -->\n"
+        )
+        packet = {
+            "title": "Curcumin OA Meta-Analysis",
+            "doi": "10.1186/s12906-025-04951-6",
+            "url": "https://link.springer.com/article/10.1186/s12906-025-04951-6",
+            "journal": "BMC Complementary Medicine and Therapies",
+            "pub_date": "2025-12",
+            "study_type": "Meta Analysis",
+            "authors": "Hsueh et al.",
+            "abstract": "Curcumin reduced CRP in knee OA.",
+        }
+        plan_healing = {
+            "heading": "## Healing Properties",
+            "parent_heading": "",
+            "bullets": [
+                {
+                    "text": "Curcumin significantly reduced serum CRP in knee OA.",
+                    "source_quote": "Curcumin significantly reduced serum CRP in knee OA.",
+                    "source_section": "Results",
+                    "claim_kind": "source_finding",
+                    "evidence_scope": "review_summary",
+                    "subsection": "Anti-Inflammatory Effects",
+                }
+            ],
+        }
+        updated1 = apply_draft_plan(original, plan_healing, packet)
+        # Inserted BEFORE trailing empty ### Bone Health stub
+        self.assertLess(
+            updated1.index("### Anti-Inflammatory Effects"),
+            updated1.index("### Bone Health"),
+        )
+        # Empty [^1] stub replaced cleanly with real [^1] citation
+        self.assertIn("[^1]: **Title:** [Curcumin OA Meta-Analysis]", updated1)
+        self.assertNotIn("**Title:** [ ]( )", updated1)
+        self.assertEqual(rendered_heading_issues(original, updated1), [])
+
+        # Adding ### Osteoarthritis with child Knee Osteoarthritis must NOT emit empty ### Osteoarthritis + sibling ### Knee Osteoarthritis
+        plan_disease = {
+            "heading": "### Osteoarthritis",
+            "parent_heading": "## Disease / Symptom Treatment",
+            "bullets": [
+                {
+                    "text": "Curcumin led to a decrease in serum CRP in patients with knee OA.",
+                    "source_quote": "Curcumin led to a decrease in serum CRP in patients with knee OA.",
+                    "source_section": "Conclusion",
+                    "claim_kind": "source_finding",
+                    "evidence_scope": "review_summary",
+                    "subsection": "Knee Osteoarthritis",
+                }
+            ],
+        }
+        updated2 = apply_draft_plan(updated1, plan_disease, packet)
+        self.assertIn("### Osteoarthritis", updated2)
+        self.assertNotIn("### Knee Osteoarthritis", updated2)
+        self.assertEqual(rendered_heading_issues(updated1, updated2), [])
+        val = validate_rendered_markdown(updated1, updated2, plan=plan_disease, packet=packet)
+        self.assertTrue(val.ok, f"Unexpected rendered issues: {val.issues}")
+
+        # Verify rendered_heading_issues catches an artificially introduced empty sibling heading
+        broken = updated1 + "\n### Empty Section\n\n### Sibling Section\n\n- Content.[^1]\n"
+        self.assertTrue(any("empty_added_heading" in i for i in rendered_heading_issues(updated1, broken)))
+
 
 if __name__ == "__main__":
     unittest.main()

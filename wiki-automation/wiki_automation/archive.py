@@ -166,10 +166,13 @@ def capture_with_html2svg(
         return False, "docker_not_found"
     validate_public_url(url)
     docker_image = image or os.environ.get("HTML2SVG_DOCKER_IMAGE", DEFAULT_HTML2SVG_IMAGE)
+    container_name = f"html2svg-{os.getpid()}-{abs(hash(url)) % 100000}"
     cmd = [
         docker,
         "run",
         "--rm",
+        "--name",
+        container_name,
         docker_image,
         url,
         "--full",
@@ -198,6 +201,9 @@ def capture_with_html2svg(
                 return False, "html2svg_invalid_pdf"
         destination.write_bytes(payload)
         return True, f"html2svg:{fmt}"
+    except subprocess.TimeoutExpired:
+        subprocess.run([docker, "rm", "-f", container_name], capture_output=True, check=False)
+        return False, f"html2svg_timeout_{timeout}s"
     except Exception as exc:
         return False, str(exc)
 
