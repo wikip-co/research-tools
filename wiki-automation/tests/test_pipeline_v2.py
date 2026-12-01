@@ -702,6 +702,122 @@ class PipelineV2Tests(unittest.TestCase):
             self.assertTrue(Path(res["report_markdown_path"]).is_file())
             self.assertTrue(Path(res["report_json_path"]).is_file())
 
+    def test_distill_harness_fixes_springer_link_animal_scope_and_fatty_acid_aliases(self) -> None:
+        from wiki_automation.local_publish import (
+            SIMPLE_MAX_DRAFT_OUTPUT_TOKENS,
+            entity_mentioned_in_quote,
+            extract_entity_aliases,
+            normalize_simple_draft_plan,
+            phrase_in_text,
+            simple_bullet_text_from_quote,
+            validate_simple_draft_plan,
+        )
+
+        # 1) Token ceiling raised to avoid truncating rich review-paper plans at 6000 tokens
+        self.assertGreaterEqual(SIMPLE_MAX_DRAFT_OUTPUT_TOKENS, 10000)
+
+        # 2) Bare / half-stripped Springer tooltip anchor link is cleaned cleanly
+        dirty = (
+            'Specifically, 100 mg Lipoic Acid/kg/day for 2 weeks i.p. '
+            '[(/article/10.1186/s12986-025-00954-9#ref-CR38 "U. Cakatay; Biogerontology 2005")] '
+            'showed prooxidant effects.'
+        )
+        cleaned = simple_bullet_text_from_quote(dirty)
+        self.assertNotIn("/article/", cleaned)
+        self.assertNotIn("#ref-CR38", cleaned)
+        self.assertIn("prooxidant effects.", cleaned)
+
+        # 3) Plural entity matches singular AND omega-3 PUFA / omega-3 FAs shorthands
+        self.assertTrue(phrase_in_text("Omega-3 Fatty Acids", "genetically predicted omega-3 fatty acid levels"))
+        fa_packet = {
+            "title": "Dietary Omega-3 Fatty Acids in Skin Disease: A Systematic Review",
+            "study_type": "Systematic Review",
+            "abstract": "Interventional studies examined omega-3 PUFA and dietary omega-3 FAs in human psoriasis.",
+            "body_markdown": "Dietary omega-3 FAs reduced skin inflammation and omega-3 PUFA supplementation improved outcomes.",
+        }
+        aliases = extract_entity_aliases(fa_packet, "Omega-3 Fatty Acids")
+        self.assertTrue(any(a.lower() == "omega-3 pufa" for a in aliases))
+        self.assertTrue(any(a.lower() == "omega-3 fas" for a in aliases))
+        self.assertTrue(entity_mentioned_in_quote("Omega-3 Fatty Acids", "Dietary omega-3 FAs reduced inflammation.", aliases))
+
+        # 4) Animal-scope normalization on preclinical packet prepends whitelisted prefix
+        preclinical_packet = {
+            "title": "Green tea in preclinical cancer models: a systematic review",
+            "study_type": "Systematic Review",
+            "abstract": "Preclinical animal studies evaluated green tea on tumor volume.",
+            "body_markdown": "Green tea significantly decreased tumor volume across pooled studies (Hedge's g = -1.76, p = 0.01).",
+        }
+        plan_pre = {
+            "decision": "publish_changes",
+            "study_type": "Systematic Review",
+            "target_proposals": [
+                {
+                    "operation": "append_existing",
+                    "target_path": "Natural Healing/Botanicals/Teas/green-tea.md",
+                    "target_entity": "Green Tea",
+                    "heading": "### Cancer",
+                    "parent_heading": "## Disease / Symptom Treatment",
+                    "rationale": "Preclinical meta-analysis.",
+                    "bullets": [
+                        {
+                            "text": "Green tea significantly decreased tumor volume across pooled studies (Hedge's g = -1.76, p = 0.01).",
+                            "source_quote": "Green tea significantly decreased tumor volume across pooled studies (Hedge's g = -1.76, p = 0.01).",
+                            "source_section": "Abstract",
+                            "claim_kind": "source_finding",
+                            "evidence_scope": "animal",
+                            "subsection": "Anticancer",
+                        }
+                    ],
+                }
+            ],
+        }
+        actions_pre = normalize_simple_draft_plan(plan_pre, packet=preclinical_packet)
+        self.assertTrue(any(a["action"] == "added_preclinical_scope_prefix" for a in actions_pre))
+        self.assertTrue(plan_pre["target_proposals"][0]["bullets"][0]["text"].startswith("In preclinical models, "))
+        val_pre = validate_simple_draft_plan(
+            plan_pre,
+            packet=preclinical_packet,
+            candidate_paths={"Natural Healing/Botanicals/Teas/green-tea.md"},
+            existing_paths={"Natural Healing/Botanicals/Teas/green-tea.md"},
+            domain="Natural Healing",
+            candidate_metadata={"Natural Healing/Botanicals/Teas/green-tea.md": {"title": "Green Tea"}},
+        )
+        self.assertTrue(val_pre.ok, val_pre.issues)
+
+        # 5) Mis-tagged animal bullet with no species cue on mixed review normalizes to review_summary
+        mixed_packet = {
+            "title": "Resveratrol in Cancer: A Narrative Review",
+            "study_type": "Review",
+            "abstract": "Resveratrol acts across clinical and preclinical cancer studies.",
+            "body_markdown": "Resveratrol therapy results in a marked upregulation of HER2 expression and decreased ERa protein.",
+        }
+        plan_mix = {
+            "decision": "publish_changes",
+            "study_type": "Review",
+            "target_proposals": [
+                {
+                    "operation": "append_existing",
+                    "target_path": "Natural Healing/Chemicals/Polyphenols/resveratrol.md",
+                    "target_entity": "Resveratrol",
+                    "heading": "## Healing Properties",
+                    "rationale": "Review mechanism.",
+                    "bullets": [
+                        {
+                            "text": "Resveratrol therapy results in a marked upregulation of HER2 expression and decreased ERa protein.",
+                            "source_quote": "Resveratrol therapy results in a marked upregulation of HER2 expression and decreased ERa protein.",
+                            "source_section": "Abstract",
+                            "claim_kind": "source_finding",
+                            "evidence_scope": "animal",
+                            "subsection": "Anticancer",
+                        }
+                    ],
+                }
+            ],
+        }
+        actions_mix = normalize_simple_draft_plan(plan_mix, packet=mixed_packet)
+        self.assertTrue(any(a["action"] == "normalized_unscoped_animal_bullet_on_mixed_review" for a in actions_mix))
+        self.assertEqual(plan_mix["target_proposals"][0]["bullets"][0]["evidence_scope"], "review_summary")
+
 
 if __name__ == "__main__":
     unittest.main()

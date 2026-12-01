@@ -67,7 +67,7 @@ MAX_ALL_CANDIDATE_CONTEXT_CHARS = 80000
 MAX_DRAFT_OUTPUT_TOKENS = 10000
 SIMPLE_MAX_SOURCE_CONTEXT_CHARS = 75000
 SIMPLE_MAX_ALL_CANDIDATE_CONTEXT_CHARS = 20000
-SIMPLE_MAX_DRAFT_OUTPUT_TOKENS = 6000
+SIMPLE_MAX_DRAFT_OUTPUT_TOKENS = 10000
 SIMPLE_OUTPUT_CONSTRAINT_REMINDERS = (
     'Omit section_summary entirely when no qualifying thesis is available. Never return '
     'an empty section_summary object or blank summary fields. Keep the literal Markdown '
@@ -671,6 +671,12 @@ def phrase_in_text(phrase: str, text: str) -> bool:
     if not last.endswith("s"):
         plural = f"{last[:-1]}ies" if last.endswith("y") and len(last) > 2 else f"{last}s"
         variants.add(" ".join([*words[:-1], plural]))
+    elif len(last) > 3:
+        if last.endswith("ies"):
+            singular = f"{last[:-3]}y"
+        else:
+            singular = last[:-1]
+        variants.add(" ".join([*words[:-1], singular]))
     return any(
         re.search(rf"(?:^|\s){re.escape(variant)}(?:$|\s)", normalized_text)
         for variant in variants
@@ -695,9 +701,12 @@ def extract_entity_aliases(packet: dict[str, Any], target_entity: str) -> list[s
     if not corpus:
         return []
     # Allow optional trailing plural 's' and flexible whitespace/hyphens in entity
-    entity_words = [re.escape(part) for part in re.split(r"[\s\-]+", entity) if part]
-    if not entity_words:
+    raw_words = [part for part in re.split(r"[\s\-]+", entity) if part]
+    if not raw_words:
         return []
+    if len(raw_words[-1]) > 3 and raw_words[-1].lower().endswith("s"):
+        raw_words[-1] = raw_words[-1][:-1]
+    entity_words = [re.escape(part) for part in raw_words]
     entity_pattern = r"[\s\-]+".join(entity_words) + r"s?"
     # Also recognize derived formulation abbreviations explicitly naming target_entity,
     # e.g. `green tea extract (GTE)`, `green tea polyphenols (GTP)`, `garlic extract (GE)`.
@@ -723,6 +732,20 @@ def extract_entity_aliases(packet: dict[str, Any], target_entity: str) -> list[s
             if abbr not in seen:
                 seen.add(abbr)
                 aliases.append(abbr)
+    # Recognize standard fatty-acid shorthands (e.g. `omega-3 PUFA`, `omega-3 FAs`)
+    fa_match = re.match(r"^(omega[\s\-]?\d+|n[\s\-]?\d+)\s+fatty\s+acids?$", entity, re.IGNORECASE)
+    if fa_match:
+        prefix_parts = [re.escape(p) for p in re.split(r"[\s\-]+", fa_match.group(1).lower()) if p]
+        prefix_pattern = r"[\s\-]?".join(prefix_parts)
+        for m in re.finditer(
+            rf"(?i:\b{prefix_pattern}\s+(?:PUFAs?|FAs?)\b)",
+            corpus,
+        ):
+            shorthand = " ".join(m.group(0).split())
+            key = shorthand.lower()
+            if key not in seen:
+                seen.add(key)
+                aliases.append(shorthand)
     return aliases
 
 
@@ -733,7 +756,8 @@ def entity_mentioned_in_quote(
     if phrase_in_text(target_entity, quote):
         return True
     for alias in aliases:
-        if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", quote):
+        flags = re.IGNORECASE if (" " in alias or "-" in alias) else 0
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", quote, flags=flags):
             return True
     return False
 
@@ -744,10 +768,12 @@ def expand_entity_aliases(
     """Expand paper-defined abbreviations in a quote to target_entity for similarity checks."""
     expanded = quote
     for alias in aliases:
+        flags = re.IGNORECASE if (" " in alias or "-" in alias) else 0
         expanded = re.sub(
             rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])",
             target_entity,
             expanded,
+            flags=flags,
         )
     return expanded
 
@@ -845,6 +871,8 @@ def strip_scope_prefix(text: str, packet: dict[str, Any]) -> str:
     prefix = scope_prefix(packet)
     if prefix and text.lower().startswith(prefix.lower()):
         return text[len(prefix):]
+    if source_is_preclinical(packet) and text.lower().startswith("in preclinical models, "):
+        return text[len("In preclinical models, "):]
     return text
 
 
@@ -2169,7 +2197,7 @@ def validate_simple_draft_plan(
                     issues.append(f"{bullet_prefix}_source_finding_scope_must_be_animal")
             if target_entity and (
                 not entity_mentioned_in_quote(target_entity, quote, entity_aliases)
-                or not phrase_in_text(target_entity, text)
+                or not entity_mentioned_in_quote(target_entity, text, entity_aliases)
                 or passage_is_mere_mention(target_entity, quote)
             ):
                 issues.append(f"{bullet_prefix}_entity_not_supported_by_passage")
@@ -2183,6 +2211,8 @@ def validate_simple_draft_plan(
                 issues.append(f"{bullet_prefix}_methods_statement_not_effect_claim")
             if is_review_meta_statement(strip_scope_prefix(text, packet)):
                 issues.append(f"{bullet_prefix}_review_meta_statement_not_effect_claim")
+            if bullet_is_animal_scope(item) and not bullet_has_species_cue(text):
+                issues.append(f"{bullet_prefix}_animal_bullet_missing_species_scope")
             normalized_quote = normalize_evidence(quote)
             if normalized_quote:
                 prior_target = assigned_quotes.setdefault(normalized_quote, target_index)
@@ -2209,6 +2239,13 @@ def simple_bullet_text_from_quote(quote: str) -> str:
     link_target = r'\((?:[^)"\n]|"[^"\n]*")+\)'
     text = re.sub(
         rf"\[\s*(?:\[(?:\d+(?:\s*[-–,]\s*\d+)*)\]{link_target}(?:\s*[,–-]\s*)?)+\s*\]",
+        "",
+        text,
+    )
+    # Strip bare or half-stripped Springer/BMC reference tooltips such as
+    # `[(/article/10.1186/...#ref-CR38 "Author; Journal...")]` or `(/article/...#ref-CR5)`
+    text = re.sub(
+        r"\[?\s*(?:\[[^\]]*\])?\(/article/[^)\"\n]*(?:\"[^\"\n]*\"[^)\"\n]*)?\)\s*\]?",
         "",
         text,
     )
@@ -2706,6 +2743,35 @@ def normalize_simple_draft_plan(
                 actions.append(
                     {**location, "action": "removed_publisher_markers"}
                 )
+            # Keep animal-scoped bullets consistent with validate_rendered_markdown:
+            # prefix strictly preclinical packets with the whitelisted model/preclinical
+            # cue, or normalize mis-tagged animal bullets on mixed reviews when the
+            # underlying quote names no animal species.
+            current_text = str(item.get("text") or "").strip()
+            if bullet_is_animal_scope(item) and not bullet_has_species_cue(current_text):
+                if source_is_preclinical(packet):
+                    prefix = scope_prefix(packet) or "In preclinical models, "
+                    body = (
+                        current_text[0].lower() + current_text[1:]
+                        if len(current_text) > 1 and current_text[0].isupper() and current_text[1].islower()
+                        else current_text
+                    )
+                    item["text"] = prefix + body
+                    actions.append(
+                        {
+                            **location,
+                            "action": "added_preclinical_scope_prefix",
+                            "prefix": prefix.strip(),
+                        }
+                    )
+                elif not bullet_has_species_cue(quote):
+                    item["evidence_scope"] = "review_summary"
+                    actions.append(
+                        {
+                            **location,
+                            "action": "normalized_unscoped_animal_bullet_on_mixed_review",
+                        }
+                    )
             pieces = split_multi_sentence_bullet(item, packet)
             if len(pieces) > 1:
                 actions.append(
@@ -2760,7 +2826,7 @@ def normalize_simple_draft_plan(
                 t = str(entry.get("text") or "")
                 if (
                     entity_mentioned_in_quote(target_entity, q, entity_aliases)
-                    and phrase_in_text(target_entity, t)
+                    and entity_mentioned_in_quote(target_entity, t, entity_aliases)
                     and not passage_is_mere_mention(target_entity, q)
                     and not is_review_meta_statement(strip_scope_prefix(t, packet))
                 ):
@@ -5494,8 +5560,6 @@ def run_local_publish(
                 ),
             )
         except ModelOutputJSONError as exc:
-            if pipeline == "simple":
-                return model_failure("drafting_invalid_json", exc)
             source_call = client.calls[-1] if client.calls else {}
             repair_record: dict[str, Any] = {
                 "attempt": attempt_number,
