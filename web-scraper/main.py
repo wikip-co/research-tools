@@ -1145,11 +1145,22 @@ def fetch_unpaywall_metadata(doi: str) -> dict[str, Any]:
         f"{quote(doi, safe='')}?email={quote(UNPAYWALL_EMAIL)}"
     )
     best_location = payload.get("best_oa_location") or {}
+    oa_pdf_urls: list[str] = []
+    seen: set[str] = set()
+    for location in [best_location, *(payload.get("oa_locations") or [])]:
+        if not isinstance(location, dict):
+            continue
+        pdf_url = normalize_whitespace(str(location.get("url_for_pdf") or ""))
+        if pdf_url.startswith(("http://", "https://")) and pdf_url not in seen:
+            seen.add(pdf_url)
+            oa_pdf_urls.append(pdf_url)
     return {
         "is_open_access": bool(payload.get("is_oa")),
         "best_open_access_url": normalize_whitespace(
             best_location.get("url_for_pdf") or best_location.get("url", "")
         ),
+        "url_for_pdf": oa_pdf_urls[0] if oa_pdf_urls else "",
+        "oa_pdf_urls": oa_pdf_urls,
         "oa_status": normalize_whitespace(payload.get("oa_status", "")),
     }
 

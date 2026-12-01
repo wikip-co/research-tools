@@ -448,6 +448,124 @@ class PipelineV2Tests(unittest.TestCase):
         }
         self.assertTrue(source_is_preclinical(rat_experiment))
 
+    def test_archive_unpaywall_retry_chromium_pdf_fallback_and_challenge_guard(self) -> None:
+        from wiki_automation import archive as archive_mod
+
+        self.assertTrue(
+            archive_mod._looks_like_challenge_or_interstitial(
+                b"<!doctype html><base href='https://www.google.com/recaptcha/challengepage/'>"
+            )
+        )
+        self.assertFalse(
+            archive_mod._looks_like_challenge_or_interstitial(
+                b"<!doctype html><html><body><h1>Resveratrol in Cancer</h1></body></html>"
+            )
+        )
+
+        # 1) Unpaywall OA-PDF retry succeeds when primary PMC /pdf/ fails
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def fake_download(url: str, dest: Path, *, timeout: int = 45) -> tuple[bool, str]:
+                if "frontiersin.org" in url:
+                    dest.write_bytes(b"%PDF-1.7\n" + b"0" * 4096)
+                    return True, url
+                return False, "not_pdf:text/html"
+
+            with (
+                patch.object(archive_mod, "_download_pdf", side_effect=fake_download),
+                patch.object(
+                    archive_mod,
+                    "fetch_unpaywall_pdf_urls",
+                    return_value=["https://www.frontiersin.org/articles/10.3389/fonc.2025.1579470/pdf"],
+                ),
+            ):
+                meta = archive_mod.capture_source_archive(
+                    "https://pmc.ncbi.nlm.nih.gov/articles/PMC12497591/",
+                    archive_root=root,
+                    packet={
+                        "url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12497591/",
+                        "doi": "10.3389/fonc.2025.1579470",
+                        "title": "Green tea cancer meta-analysis",
+                    },
+                )
+            self.assertEqual(meta["capture_method"], "unpaywall_pdf")
+            self.assertEqual(meta["archive_kind"], "pdf")
+            self.assertTrue(Path(meta["archive_path"]).is_file())
+
+        # 2) PMC URL prefers chromium_pdf when native/Unpaywall PDF fail (skips 90s html2svg timeout)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def fake_chromium(url: str, dest: Path, *, wait_ms: int = 1500, timeout: int = 60) -> tuple[bool, str]:
+                dest.write_bytes(b"%PDF-1.4\n" + b"1" * 8192)
+                return True, "chromium_pdf:status=200,body_chars=45000"
+
+            with (
+                patch.object(archive_mod, "_download_pdf", return_value=(False, "not_pdf:text/html")),
+                patch.object(archive_mod, "fetch_unpaywall_pdf_urls", return_value=[]),
+                patch.object(archive_mod, "capture_with_chromium_pdf", side_effect=fake_chromium) as mock_chr,
+                patch.object(archive_mod, "capture_with_html2svg") as mock_svg,
+            ):
+                meta = archive_mod.capture_source_archive(
+                    "https://pmc.ncbi.nlm.nih.gov/articles/PMC12953729/",
+                    archive_root=root,
+                    packet={
+                        "url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12953729/",
+                        "doi": "10.1002/hsr2.71995",
+                        "title": "Resveratrol cancer review",
+                    },
+                )
+            self.assertEqual(meta["capture_method"], "chromium_pdf")
+            self.assertEqual(mock_chr.call_count, 1)
+            self.assertEqual(mock_svg.call_count, 0)
+
+        # 3) Non-PMC page falls back from html2svg timeout to chromium_pdf
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def fake_chromium2(url: str, dest: Path, *, wait_ms: int = 1500, timeout: int = 60) -> tuple[bool, str]:
+                dest.write_bytes(b"%PDF-1.4\n" + b"2" * 8192)
+                return True, "chromium_pdf:status=200,body_chars=12000"
+
+            with (
+                patch.object(archive_mod, "_download_pdf", return_value=(False, "not_pdf:text/html")),
+                patch.object(archive_mod, "fetch_unpaywall_pdf_urls", return_value=[]),
+                patch.object(archive_mod, "capture_with_html2svg", return_value=(False, "html2svg_timeout_90s")),
+                patch.object(archive_mod, "capture_with_chromium_pdf", side_effect=fake_chromium2),
+            ):
+                meta = archive_mod.capture_source_archive(
+                    "https://example.org/study/123",
+                    archive_root=root,
+                    packet={"url": "https://example.org/study/123", "doi": "10.1000/test", "title": "Study"},
+                )
+            self.assertEqual(meta["capture_method"], "chromium_pdf")
+
+        # 4) Raw HTML fallback refuses to archive a reCAPTCHA challenge page
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(archive_mod, "_download_pdf", return_value=(False, "not_pdf:text/html")),
+                patch.object(archive_mod, "fetch_unpaywall_pdf_urls", return_value=[]),
+                patch.object(archive_mod, "capture_with_html2svg", return_value=(False, "html2svg_timeout_90s")),
+                patch.object(archive_mod, "capture_with_chromium_pdf", return_value=(False, "chromium_pdf_blocked_challenge")),
+                patch.object(
+                    archive_mod,
+                    "_fetch_public_bytes",
+                    return_value=(
+                        b"<!doctype html><base href='https://www.google.com/recaptcha/challengepage/'>",
+                        "text/html",
+                        "https://example.org/study/123",
+                    ),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "blocked by challenge"):
+                    archive_mod.capture_source_archive(
+                        "https://example.org/study/123",
+                        archive_root=root,
+                        packet={"url": "https://example.org/study/123", "title": "Blocked"},
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

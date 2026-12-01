@@ -9,13 +9,29 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 from urllib.request import Request
 
 from content_agent_core.url_safety import public_urlopen, validate_public_url
 
 DEFAULT_PROTON_REMOTE_ROOT = "/my-files/wikip-co/research"
 DEFAULT_HTML2SVG_IMAGE = "fathyb/html2svg"
+DEFAULT_UNPAYWALL_EMAIL = "research@wikip.co"
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+CHALLENGE_MARKERS = (
+    "recaptchachallengepageui",
+    "google.com/recaptcha/challengepage",
+    "cf-challenge",
+    "challenge-platform",
+    "just a moment...",
+    "verify you are human",
+    "attention required! | cloudflare",
+    "access denied | cloudflare",
+    "enable javascript and cookies to continue",
+)
 DEFAULT_PROTON_CLI_CANDIDATES = (
     Path.home() / "Projects" / "proton-sdk" / "cli" / "release" / "proton-drive",
     Path.home() / ".local" / "bin" / "proton-drive",
@@ -49,6 +65,65 @@ def resolve_proton_drive_cli(configured: str | None = None) -> str | None:
     return None
 
 
+def _is_pmc_url(url: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:pmc\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov/pmc)/articles/PMC\d+",
+            str(url or ""),
+            re.IGNORECASE,
+        )
+    )
+
+
+def _looks_like_challenge_or_interstitial(content: bytes | str, title: str = "") -> bool:
+    """Detect anti-bot challenge/interstitial pages so they are never saved as valid archives."""
+    if isinstance(content, bytes):
+        sample = content[:8192].decode("utf-8", errors="ignore").lower()
+    else:
+        sample = content[:8192].lower()
+    combined = f"{title.lower()}\n{sample}"
+    return any(marker in combined for marker in CHALLENGE_MARKERS)
+
+
+def fetch_unpaywall_pdf_urls(
+    doi: str,
+    *,
+    email: str | None = None,
+    timeout: int = 20,
+) -> list[str]:
+    """Query Unpaywall for open-access PDF URLs across all OA locations for a DOI."""
+    cleaned_doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", str(doi or "").strip(), flags=re.IGNORECASE).strip()
+    if not cleaned_doi:
+        return []
+    contact = (email or os.environ.get("UNPAYWALL_EMAIL") or DEFAULT_UNPAYWALL_EMAIL).strip()
+    if not contact:
+        return []
+    api_url = f"https://api.unpaywall.org/v2/{quote(cleaned_doi, safe='')}?email={quote(contact)}"
+    try:
+        payload, _, _ = _fetch_public_bytes(
+            api_url,
+            headers={"User-Agent": BROWSER_USER_AGENT, "Accept": "application/json"},
+            timeout=timeout,
+            max_bytes=2 * 1024 * 1024,
+        )
+        data = json.loads(payload.decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    urls: list[str] = []
+    seen: set[str] = set()
+    locations = [data.get("best_oa_location"), *(data.get("oa_locations") or [])]
+    for loc in locations:
+        if not isinstance(loc, dict):
+            continue
+        pdf_url = str(loc.get("url_for_pdf") or "").strip()
+        if pdf_url.startswith(("http://", "https://")) and pdf_url not in seen:
+            seen.add(pdf_url)
+            urls.append(pdf_url)
+    return urls
+
+
 def candidate_pdf_urls(source: str, packet: dict[str, Any] | None = None) -> list[str]:
     """Return ordered candidate direct-PDF URLs for an article."""
     urls: list[str] = []
@@ -65,8 +140,14 @@ def candidate_pdf_urls(source: str, packet: dict[str, Any] | None = None) -> lis
         if isinstance(external, dict):
             unpaywall = external.get("unpaywall")
             if isinstance(unpaywall, dict):
+                for oa_url in unpaywall.get("oa_pdf_urls") or []:
+                    val = str(oa_url or "").strip()
+                    if val.startswith(("http://", "https://")):
+                        urls.append(val)
                 oa_pdf = str(unpaywall.get("url_for_pdf") or unpaywall.get("best_open_access_url") or "").strip()
-                if oa_pdf.startswith(("http://", "https://")) and oa_pdf.lower().endswith(".pdf"):
+                if oa_pdf.startswith(("http://", "https://")) and (
+                    oa_pdf.lower().endswith(".pdf") or "/pdf" in oa_pdf.lower()
+                ):
                     urls.append(oa_pdf)
 
         resolved_url = str(packet.get("url") or packet.get("requested_url") or source_str).strip()
@@ -208,6 +289,49 @@ def capture_with_html2svg(
         return False, str(exc)
 
 
+def capture_with_chromium_pdf(
+    url: str,
+    destination: Path,
+    *,
+    wait_ms: int = 1500,
+    timeout: int = 60,
+) -> tuple[bool, str]:
+    """Render a public article page to a searchable PDF via local Playwright headless Chromium."""
+    validate_public_url(url)
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as exc:
+        return False, f"playwright_unavailable:{exc}"
+
+    timeout_ms = max(10, int(timeout)) * 1000
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                context = browser.new_context(user_agent=BROWSER_USER_AGENT)
+                page = context.new_page()
+                resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                if wait_ms > 0:
+                    page.wait_for_timeout(wait_ms)
+                title = page.title() or ""
+                html = page.content() or ""
+                if _looks_like_challenge_or_interstitial(html, title):
+                    return False, "chromium_pdf_blocked_challenge"
+                body_text = (page.inner_text("body") or "").strip()
+                if len(body_text) < 400:
+                    return False, f"chromium_pdf_thin_body:{len(body_text)}"
+                pdf_bytes = page.pdf(format="Letter", print_background=True)
+                if not pdf_bytes.startswith(b"%PDF-") or len(pdf_bytes) < 4096:
+                    return False, "chromium_pdf_invalid_pdf"
+                destination.write_bytes(pdf_bytes)
+                status = resp.status if resp else 0
+                return True, f"chromium_pdf:status={status},body_chars={len(body_text)}"
+            finally:
+                browser.close()
+    except Exception as exc:
+        return False, f"chromium_pdf_error:{str(exc)[:300]}"
+
+
 def capture_source_archive(
     source: str,
     *,
@@ -215,15 +339,20 @@ def capture_source_archive(
     packet: dict[str, Any] | None = None,
     html2svg_mode: str = "auto",
     html2svg_format: str = "svg",
+    chromium_pdf_mode: str = "auto",
+    unpaywall_retry: bool = True,
     timeout: int = 90,
 ) -> dict[str, Any]:
     """Preserve a faithful archival copy of a scientific article.
 
     Strategy:
       1. Local PDF/file copy if source is a local file.
-      2. Direct PDF download (source PDF URL, citation_pdf_url, Unpaywall, PMC/MDPI/BMC PDF).
-      3. Full-page vector SVG (or PDF) via fathyb/html2svg Docker image.
-      4. Safe public_urlopen raw HTML fallback so a source copy is always preserved.
+      2. Direct PDF download (source PDF URL, citation_pdf_url, packet Unpaywall, MDPI/BMC/PMC PDF).
+      3. Unpaywall API OA-PDF retry across all OA locations when a DOI is known.
+      4. Headless Chromium page.pdf() via local Playwright (preferred for PMC URLs and used as
+         fallback when html2svg fails or times out).
+      5. Full-page vector SVG (or PDF) via fathyb/html2svg Docker image for non-PMC HTML pages.
+      6. Safe public_urlopen raw HTML fallback (rejecting anti-bot challenge interstitials).
     """
     now = datetime.now(timezone.utc)
     timestamp = now.strftime("%Y%m%dT%H%M%SZ")
@@ -259,7 +388,9 @@ def capture_source_archive(
         metadata["final_url"] = resolved_url
 
         # 1. Try native PDF URLs first
+        tried_pdf_urls: set[str] = set()
         for pdf_url in candidate_pdf_urls(source, packet):
+            tried_pdf_urls.add(pdf_url)
             pdf_dest = archive_dir / f"{slug}.pdf"
             ok, detail = _download_pdf(pdf_url, pdf_dest, timeout=min(timeout, 60))
             metadata["attempts"].append({"method": "native_pdf", "url": pdf_url, "ok": ok, "detail": detail})
@@ -269,7 +400,38 @@ def capture_source_archive(
                 metadata["final_url"] = detail
                 break
 
-        # 2. If no native PDF, try fathyb/html2svg vector capture
+        # 1b. Unpaywall API OA-PDF retry across all oa_locations when DOI is available
+        if archive_path is None and unpaywall_retry and doi:
+            for oa_pdf_url in fetch_unpaywall_pdf_urls(doi, timeout=min(timeout, 25)):
+                if oa_pdf_url in tried_pdf_urls:
+                    continue
+                tried_pdf_urls.add(oa_pdf_url)
+                pdf_dest = archive_dir / f"{slug}.pdf"
+                ok, detail = _download_pdf(oa_pdf_url, pdf_dest, timeout=min(timeout, 60))
+                metadata["attempts"].append(
+                    {"method": "unpaywall_pdf", "url": oa_pdf_url, "ok": ok, "detail": detail}
+                )
+                if ok:
+                    archive_path = pdf_dest
+                    capture_method = "unpaywall_pdf"
+                    metadata["final_url"] = detail
+                    break
+
+        # 2a. For PMC URLs (or chromium_pdf_mode == "prefer"), render PDF with local Playwright Chromium first
+        prefer_chromium = chromium_pdf_mode == "prefer" or (
+            chromium_pdf_mode != "off" and _is_pmc_url(resolved_url)
+        )
+        if archive_path is None and prefer_chromium:
+            pdf_dest = archive_dir / f"{slug}.pdf"
+            ok, detail = capture_with_chromium_pdf(resolved_url, pdf_dest, timeout=min(timeout, 60))
+            metadata["attempts"].append(
+                {"method": "chromium_pdf", "url": resolved_url, "ok": ok, "detail": detail}
+            )
+            if ok:
+                archive_path = pdf_dest
+                capture_method = "chromium_pdf"
+
+        # 2b. If still no archive, try fathyb/html2svg vector capture
         if archive_path is None and html2svg_mode != "off":
             ext = "pdf" if html2svg_format == "pdf" else "svg"
             vec_dest = archive_dir / f"{slug}.{ext}"
@@ -284,14 +446,30 @@ def capture_source_archive(
                 archive_path = vec_dest
                 capture_method = f"html2svg_{ext}"
 
-        # 3. Fallback: safe raw HTML capture
+        # 2c. If html2svg failed/timed out (or was off) and Chromium PDF wasn't tried yet, try Chromium PDF
+        if archive_path is None and chromium_pdf_mode != "off" and not prefer_chromium:
+            pdf_dest = archive_dir / f"{slug}.pdf"
+            ok, detail = capture_with_chromium_pdf(resolved_url, pdf_dest, timeout=min(timeout, 60))
+            metadata["attempts"].append(
+                {"method": "chromium_pdf", "url": resolved_url, "ok": ok, "detail": detail}
+            )
+            if ok:
+                archive_path = pdf_dest
+                capture_method = "chromium_pdf"
+
+        # 3. Fallback: safe raw HTML capture (rejecting anti-bot challenge interstitials)
         if archive_path is None:
             payload, content_type, final_url = _fetch_public_bytes(
                 resolved_url,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; wikip-co-research/1.0)"},
+                headers={"User-Agent": BROWSER_USER_AGENT, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
                 timeout=min(timeout, 60),
                 max_bytes=25 * 1024 * 1024,
             )
+            if _looks_like_challenge_or_interstitial(payload):
+                metadata["attempts"].append(
+                    {"method": "http_raw", "url": resolved_url, "ok": False, "detail": "blocked_challenge_page"}
+                )
+                raise RuntimeError(f"Source archival blocked by challenge/interstitial page for {resolved_url}")
             ext = ".pdf" if content_type == "application/pdf" or payload.startswith(b"%PDF-") else ".html"
             raw_dest = archive_dir / f"{slug}{ext}"
             raw_dest.write_bytes(payload)
