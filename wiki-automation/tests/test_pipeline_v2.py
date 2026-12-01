@@ -417,6 +417,37 @@ class PipelineV2Tests(unittest.TestCase):
         self.assertEqual(len(plan["target_proposals"][0]["bullets"]), 1)
         self.assertTrue(any(a["action"] == "dropped_review_meta_bullet" for a in actions))
 
+    def test_source_is_preclinical_distinguishes_mixed_reviews_from_animal_only(self) -> None:
+        from wiki_automation.local_publish import source_is_preclinical
+
+        mixed_review = {
+            "title": "Specialized Pro-Resolving Lipid Mediators and Dietary Omega-3/6 Fatty Acids in Selected Inflammatory Skin Diseases: A Systematic Review",
+            "study_type": "Systematic Review",
+            "abstract": "Eligible studies included experimental, animal, mechanistic human, and interventional research examining omega-3 fatty acids.",
+        }
+        self.assertFalse(source_is_preclinical(mixed_review))
+
+        preclinical_review = {
+            "title": "A systematic review and meta-analysis of the effects of green tea in preclinical animal models of cancer",
+            "study_type": "Systematic Review",
+            "abstract": "Preclinical rodent studies were synthesized to assess tumor volume in mice and rats.",
+        }
+        self.assertTrue(source_is_preclinical(preclinical_review))
+
+        human_rct = {
+            "title": "Efficacy of garlic in women with PCOS: a randomized controlled trial",
+            "study_type": "Randomized Controlled Trial",
+            "abstract": "Building on prior animal studies, 80 patients were randomized to garlic or placebo for 12 weeks.",
+        }
+        self.assertFalse(source_is_preclinical(human_rct))
+
+        rat_experiment = {
+            "title": "Effects of omega-3 supplementation on hepatic steatosis",
+            "study_type": "Research Article",
+            "abstract": "High-fat diet rats received omega-3 fatty acids for 8 weeks.",
+        }
+        self.assertTrue(source_is_preclinical(rat_experiment))
+
 
 if __name__ == "__main__":
     unittest.main()

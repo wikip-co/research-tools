@@ -159,19 +159,39 @@ def source_evidence(packet: dict[str, Any]) -> str:
 
 
 def source_is_preclinical(packet: dict[str, Any]) -> bool:
-    """Return whether packet metadata explicitly describes non-human evidence."""
+    """Return whether packet metadata describes strictly non-human/preclinical evidence.
+
+    Mixed-evidence reviews (covering both animal and human/clinical studies) and
+    human clinical trials that mention prior animal studies in background text
+    are not classified as strictly preclinical unless the title itself restricts
+    the work to preclinical or animal models.
+    """
+    preclinical_re = r"\b(?:animal|animals|preclinical|in vivo|rat|rats|mouse|mice|rodent|rodents)\b"
+    human_clinical_re = (
+        r"\b(?:human|humans|clinical|patient|patients|interventional|randomized|rct|rcts|trial|trials)\b"
+    )
+    title_and_type = normalize_evidence(
+        " ".join(str(packet.get(key) or "") for key in ("title", "study_type"))
+    )
     source_kind = normalize_evidence(
         " ".join(
             str(packet.get(key) or "")
             for key in ("title", "abstract", "study_type", "keywords")
         )
     )
-    return bool(
-        re.search(
-            r"\b(?:animal|animals|preclinical|in vivo|rat|rats|mouse|mice)\b",
-            source_kind,
-        )
-    )
+    if not re.search(preclinical_re, source_kind):
+        return False
+    if re.search(preclinical_re, title_and_type):
+        return True
+    is_review = bool(re.search(r"\b(?:review|meta analysis)\b", title_and_type))
+    if is_review and re.search(human_clinical_re, source_kind):
+        return False
+    if re.search(
+        r"\b(?:randomized controlled trial|clinical trial|double blind|placebo controlled|patients?)\b",
+        title_and_type,
+    ):
+        return False
+    return True
 
 
 def study_type_matches_packet(plan_study_type: str, packet: dict[str, Any]) -> bool:
