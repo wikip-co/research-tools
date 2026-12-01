@@ -2889,6 +2889,18 @@ def insert_under_heading(
         if (candidate_level and candidate_level <= parent_level) or is_reference:
             end = index
             break
+    # Insert before trailing empty sibling placeholder headings under parent_heading
+    # (e.g. empty ### Heart Health or ### Heart Disease) so new populated subsections
+    # do not sit visually beneath an empty heading.
+    probe = end - 1
+    while probe > start:
+        while probe > start and not lines[probe].strip():
+            probe -= 1
+        if probe > start and heading_level(lines[probe]) > parent_level:
+            end = probe
+            probe -= 1
+        else:
+            break
     block = [heading, "", *bullet_block.splitlines(), ""]
     lines[end:end] = ([""] if end and lines[end - 1].strip() else []) + block
     return "\n".join(lines).rstrip() + "\n"
