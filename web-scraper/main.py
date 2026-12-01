@@ -977,14 +977,35 @@ def normalize_title_key(value: str) -> str:
     return _re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
 
 
+def _strip_publisher_title_suffix(value: str) -> str:
+    text = (value or "").strip()
+    if " | " in text:
+        head = text.split(" | ", 1)[0].strip()
+        if len(head.split()) >= 3:
+            text = head
+    text = _re.sub(
+        r"\s*[-–—]\s*(?:pmc|pubmed(?: central)?|sciencedirect|springer(?:link|\s+nature(?:\s+link)?)?|nature|mdpi|frontiers)\s*$",
+        "",
+        text,
+        flags=_re.IGNORECASE,
+    ).strip()
+    return text
+
+
 def title_match_score(left: str, right: str) -> float:
-    left_terms = set(normalize_title_key(left).split())
-    right_terms = set(normalize_title_key(right).split())
-    if not left_terms or not right_terms:
-        return 0.0
-    if left_terms == right_terms:
-        return 1.0
-    return len(left_terms & right_terms) / max(len(left_terms), len(right_terms))
+    def _score(a: str, b: str) -> float:
+        left_terms = set(normalize_title_key(a).split())
+        right_terms = set(normalize_title_key(b).split())
+        if not left_terms or not right_terms:
+            return 0.0
+        if left_terms == right_terms:
+            return 1.0
+        return len(left_terms & right_terms) / max(len(left_terms), len(right_terms))
+
+    return max(
+        _score(left, right),
+        _score(_strip_publisher_title_suffix(left), _strip_publisher_title_suffix(right)),
+    )
 
 
 def strip_markup(value: str) -> str:
