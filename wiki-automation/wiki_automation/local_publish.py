@@ -774,7 +774,7 @@ def word_token_similarity(left: str, right: str) -> float:
 
 
 SPECIES_CUE_PATTERN = (
-    r"\b(?:rats?|mice|mouse|murine|rodents?|rabbits?|piglets?|zebrafish|in vivo|animals?)\b"
+    r"\b(?:rats?|mice|mouse|murine|rodents?|rabbits?|piglets?|zebrafish|in vivo|animals?|preclinical)\b"
 )
 METHODS_STATEMENT_PATTERN = (
     r"\b(?:approach|method|methods|process|processing|procedure|protocol|technique)\b"
@@ -2553,6 +2553,28 @@ def normalize_simple_draft_plan(
                                 "action": "replaced_section_summary_with_source_thesis",
                             }
                         )
+            # If the optional section_summary still fails entity or preclinical scope
+            # checks, drop it cleanly rather than blocking valid bullets.
+            final_summary = proposal.get("section_summary")
+            if isinstance(final_summary, dict):
+                s_text = str(final_summary.get("text") or "").strip()
+                s_quote = str(final_summary.get("source_quote") or "").strip()
+                bad_entity = bool(
+                    target_entity
+                    and (
+                        not entity_mentioned_in_quote(target_entity, s_quote, entity_aliases)
+                        or not phrase_in_text(target_entity, s_text)
+                    )
+                )
+                bad_scope = bool(source_is_preclinical(packet) and not bullet_has_species_cue(s_text))
+                if not s_text or not exact_source_passage(packet, s_quote) or bad_entity or bad_scope:
+                    proposal.pop("section_summary", None)
+                    actions.append(
+                        {
+                            "target_index": target_index,
+                            "action": "dropped_invalid_optional_section_summary",
+                        }
+                    )
         bullets = proposal.get("bullets")
         if not isinstance(bullets, list):
             continue
@@ -3775,10 +3797,15 @@ def simple_draft_prompt(
         }
         for candidate in candidates
     ]
-    preferred_entity = str(
-        (new_article_seed or {}).get("target_entity")
-        or (candidates[0].get("title") if candidates else "")
-        or ""
+    top_existing_entity = (
+        str(candidates[0].get("title") or "")
+        if candidates and candidates[0].get("entity_compatible") and float(candidates[0].get("score") or 0) >= 400
+        else ""
+    )
+    preferred_entity = (
+        top_existing_entity
+        or str((new_article_seed or {}).get("target_entity") or "")
+        or (str(candidates[0].get("title") or "") if candidates else "")
     )
     rules = """Extract and place the paper in this same pass.
 
