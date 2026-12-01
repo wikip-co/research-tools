@@ -173,6 +173,29 @@ class PipelineV2Tests(unittest.TestCase):
         self.assertIn("PR #42", updated)
         self.assertIn("Always retain p-values.", updated)
 
+    def test_springer_citation_cleanup_and_title_stripping(self) -> None:
+        from wiki_automation.local_publish import clean_source_title, dead_anchor_links, simple_bullet_text_from_quote
+
+        raw = (
+            'Furthermore, curcumin has been shown to improve glycemic control and lipid metabolism '
+            '[[8](/article/10.1186/s12906-025-04951-6#ref-CR8 "Chien YJ, et al. Effects of Curcumin. Nutrients. 2021;13(2):684.")].'
+        )
+        cleaned = simple_bullet_text_from_quote(raw)
+        self.assertEqual(
+            cleaned,
+            "Furthermore, curcumin has been shown to improve glycemic control and lipid metabolism.",
+        )
+        self.assertEqual(
+            clean_source_title(
+                {
+                    "title": "Effects of curcumin on knee OA | BMC Complementary Medicine and Therapies | Springer Nature Link",
+                    "journal": "BMC Complementary Medicine and Therapies",
+                }
+            ),
+            "Effects of curcumin on knee OA",
+        )
+        self.assertTrue(dead_anchor_links("Broken [(/article/10.1186/s12906-025-04951-6#ref-CR5"))
+
 
 if __name__ == "__main__":
     unittest.main()

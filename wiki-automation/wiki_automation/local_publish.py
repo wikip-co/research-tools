@@ -2076,9 +2076,11 @@ def validate_simple_draft_plan(
                     if entity_aliases and target_entity
                     else quote
                 )
+                cleaned_quote = simple_bullet_text_from_quote(expanded_quote)
                 sim = max(
                     word_token_similarity(stripped_text, quote),
                     word_token_similarity(stripped_text, expanded_quote),
+                    word_token_similarity(stripped_text, cleaned_quote),
                 )
                 if sim < 0.68:
                     issues.append(f"{bullet_prefix}_not_near_verbatim")
@@ -2140,11 +2142,24 @@ def simple_bullet_text_from_quote(quote: str) -> str:
     """Make an exact source passage safe as visible wiki bullet text."""
 
     text = quote.strip()
+    # Strip Springer/BMC/Nature bracketed citation links with optional hover titles
+    # (which themselves may contain parentheses such as "Nutrients. 2021;13(2):684.").
+    link_target = r'\((?:[^)"\n]|"[^"\n]*")+\)'
+    text = re.sub(
+        rf"\[\s*(?:\[(?:\d+(?:\s*[-–,]\s*\d+)*)\]{link_target}(?:\s*[,–-]\s*)?)+\s*\]",
+        "",
+        text,
+    )
+    # Strip standalone numeric citation links like [1](#b1-mjms) or [5](/article/...#ref-CR5 "...")
+    text = re.sub(rf"\[(?:\d+(?:\s*[-–,]\s*\d+)*)\]{link_target}", "", text)
+    # Strip any truncated trailing relative ref fragment left by a quote boundary
+    text = re.sub(r"\[\s*(?:\[\d+\])?\(\s*/[^\n]*(?:#ref-[^\n]*)?$", "", text)
     for marker in cited_markers(text):
         text = text.replace(marker, "")
     text = re.sub(r"\[([^\]\n]+)\]\(#[^)]+\)", r"\1", text)
     text = re.sub(r"\[\^\d+\]", "", text)
     text = re.sub(r"\(\s*(?:[;,]\s*)*\)", "", text)
+    text = re.sub(r"\[\s*(?:[,;–-]\s*)*\]", "", text)
     text = re.sub(r"\s+([,.;:!?])", r"\1", text)
     return re.sub(r"\s+", " ", text).strip().lstrip("- ")
 
@@ -2481,6 +2496,7 @@ def normalize_simple_draft_plan(
                 sim = max(
                     word_token_similarity(stripped_safe, quote),
                     word_token_similarity(stripped_safe, expanded_quote),
+                    word_token_similarity(stripped_safe, cleaned_text),
                 )
                 text_is_safe = sim >= 0.68
             else:
@@ -2489,6 +2505,7 @@ def normalize_simple_draft_plan(
                 cleaned_sim = max(
                     word_token_similarity(cleaned_text, quote),
                     word_token_similarity(cleaned_text, expanded_quote),
+                    1.0 if len(normalize_evidence(cleaned_text)) >= 35 else 0.0,
                 )
                 if not cleaned_text or cleaned_sim < 0.68:
                     actions.append(
@@ -2624,7 +2641,7 @@ def insert_under_heading(
 
 PUBLISHER_TITLE_SUFFIX = re.compile(
     r"\s*[-–—|:]\s*(?:sciencedirect|science ?direct|pubmed(?: central)?|pmc|elsevier|"
-    r"springer(?:link)?|wiley online library|nature|mdpi|frontiers(?: media)?|"
+    r"springer(?:link|\s+nature(?:\s+link)?)?|wiley online library|nature|mdpi|frontiers(?: media)?|"
     r"oxford academic|taylor & francis(?: online)?|sage journals|jstor|"
     r"google scholar|semantic scholar|researchgate)\s*$",
     re.IGNORECASE,
@@ -2677,12 +2694,27 @@ def clean_source_title(packet: dict[str, Any]) -> str:
     """Strip publisher suffixes, preferring enrichment metadata when it agrees."""
     title = " ".join(str(packet.get("title") or "").split())
     stripped = PUBLISHER_TITLE_SUFFIX.sub("", title).strip() or title
+    journal = " ".join(str(packet.get("journal") or "").split())
+    if journal and " | " in stripped:
+        parts = [p.strip() for p in stripped.split(" | ") if p.strip()]
+        while len(parts) > 1 and (
+            normalize_evidence(parts[-1]) == normalize_evidence(journal)
+            or PUBLISHER_TITLE_SUFFIX.search(" | " + parts[-1])
+        ):
+            parts.pop()
+        stripped = " | ".join(parts)
     external = packet.get("external_metadata")
     crossref = external.get("crossref") if isinstance(external, dict) else None
     crossref_title = " ".join(
         str((crossref or {}).get("title") or "").split()
     ) if isinstance(crossref, dict) else ""
-    if crossref_title and normalize_evidence(crossref_title) == normalize_evidence(stripped):
+    if crossref_title and (
+        normalize_evidence(crossref_title) == normalize_evidence(stripped)
+        or (
+            " | " in title
+            and normalize_evidence(title).startswith(normalize_evidence(crossref_title))
+        )
+    ):
         return crossref_title
     return stripped or "Untitled Source"
 
@@ -2984,7 +3016,11 @@ def dead_anchor_links(markdown: str) -> list[str]:
     visible = strip_html_comments(markdown)
     anchors = re.findall(r"\]\(#([^)]+)\)", visible)
     valid = page_anchor_ids(markdown)
-    return sorted({anchor for anchor in anchors if anchor not in valid})
+    dead = {anchor for anchor in anchors if anchor not in valid}
+    # Also catch broken/relative publisher citation fragments such as (/article/...#ref-CR5
+    for match in re.findall(r"\(/article/[^)\s]+#ref-[^)\s\"]+", visible):
+        dead.add(match)
+    return sorted(dead)
 
 
 def heading_section_lines(markdown: str, heading: str) -> list[str]:

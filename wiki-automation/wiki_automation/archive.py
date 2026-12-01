@@ -77,11 +77,15 @@ def candidate_pdf_urls(source: str, packet: dict[str, Any] | None = None) -> lis
         # MDPI articles expose /pdf
         if "mdpi.com/" in resolved_url and not resolved_url.rstrip("/").endswith("/pdf"):
             urls.append(resolved_url.rstrip("/") + "/pdf")
-        # BioMedCentral / SpringerOpen articles expose track/pdf/<doi>.pdf
+        # BioMedCentral / SpringerLink / SpringerOpen articles expose predictable PDF paths
         doi = str(packet.get("doi") or "").strip()
         parsed = urlparse(resolved_url)
-        if doi and "biomedcentral.com" in (parsed.hostname or "").lower():
-            urls.append(f"https://{parsed.hostname}/counter/pdf/{doi}.pdf")
+        host = (parsed.hostname or "").lower()
+        if doi and ("link.springer.com" in host or "springer.com" in host):
+            urls.append(f"https://link.springer.com/content/pdf/{doi}.pdf")
+        if doi and "biomedcentral.com" in host:
+            urls.append(f"https://{host}/counter/pdf/{doi}.pdf")
+            urls.append(f"https://link.springer.com/content/pdf/{doi}.pdf")
 
     deduped: list[str] = []
     seen: set[str] = set()
