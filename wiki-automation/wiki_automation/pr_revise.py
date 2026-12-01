@@ -339,7 +339,7 @@ def run_pr_revision(
     run_command(["git", "fetch", "origin", head_branch], cwd=content_repo)
     worktree_dir = Path(tempfile.mkdtemp(prefix=f"pr-revise-{pr_number}-"))
     run_command(
-        ["git", "worktree", "add", "--detach", str(worktree_dir), f"origin/{head_branch}"],
+        ["git", "worktree", "add", "--detach", str(worktree_dir), "FETCH_HEAD"],
         cwd=content_repo,
     )
     try:
