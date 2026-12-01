@@ -566,6 +566,142 @@ class PipelineV2Tests(unittest.TestCase):
                         packet={"url": "https://example.org/study/123", "title": "Blocked"},
                     )
 
+    def test_skill_distill_multi_case_regression_gating(self) -> None:
+        import json
+
+        from wiki_automation import skill_distill as sd
+
+        self.assertEqual(sd.parse_pr_number_list(["34,35", "#36", "35, 37"]), [34, 35, 36, 37])
+
+        baseline = {
+            "total_cases": 3,
+            "validated_cases": 3,
+            "all_validated": True,
+            "mean_score": 8.0,
+            "cases": [
+                {"pr_number": 34, "validation_ok": True, "best_score": 8, "status": "validated_draft", "reason": None},
+                {"pr_number": 35, "validation_ok": True, "best_score": 8, "status": "validated_draft", "reason": None},
+                {"pr_number": 36, "validation_ok": True, "best_score": 8, "status": "validated_draft", "reason": None},
+            ],
+        }
+        improved = {
+            "total_cases": 3,
+            "validated_cases": 3,
+            "all_validated": True,
+            "mean_score": 8.67,
+            "cases": [
+                {"pr_number": 34, "validation_ok": True, "best_score": 9, "status": "validated_draft", "reason": None},
+                {"pr_number": 35, "validation_ok": True, "best_score": 9, "status": "validated_draft", "reason": None},
+                {"pr_number": 36, "validation_ok": True, "best_score": 8, "status": "validated_draft", "reason": None},
+            ],
+        }
+        ok_check = sd.compare_regression_results(baseline, improved)
+        self.assertTrue(ok_check["passed"])
+        self.assertEqual(len(ok_check["improvements"]), 2)
+        self.assertEqual(ok_check["regressions"], [])
+
+        # Candidate drops PR #36 by 3 points -> fails regression gate
+        score_regressed = {
+            "total_cases": 3,
+            "validated_cases": 3,
+            "all_validated": True,
+            "mean_score": 7.67,
+            "cases": [
+                {"pr_number": 34, "validation_ok": True, "best_score": 9, "status": "validated_draft", "reason": None},
+                {"pr_number": 35, "validation_ok": True, "best_score": 9, "status": "validated_draft", "reason": None},
+                {"pr_number": 36, "validation_ok": True, "best_score": 5, "status": "validated_draft", "reason": None},
+            ],
+        }
+        bad_score = sd.compare_regression_results(baseline, score_regressed, max_case_drop=1)
+        self.assertFalse(bad_score["passed"])
+        self.assertTrue(any(r["kind"] == "score_drop" and r["pr_number"] == 36 for r in bad_score["regressions"]))
+
+        # Candidate breaks deterministic validation on PR #35 even without baseline -> fails gate
+        broken = {
+            "total_cases": 2,
+            "validated_cases": 1,
+            "all_validated": False,
+            "mean_score": 4.5,
+            "cases": [
+                {"pr_number": 34, "validation_ok": True, "best_score": 9, "status": "validated_draft", "reason": None},
+                {"pr_number": 35, "validation_ok": False, "best_score": 0, "status": "needs_review", "reason": "deterministic_quality_gate_failed"},
+            ],
+        }
+        bad_val = sd.compare_regression_results(None, broken)
+        self.assertFalse(bad_val["passed"])
+        self.assertTrue(any(r["kind"] == "validation_failed" and r["pr_number"] == 35 for r in bad_val["regressions"]))
+
+        # End-to-end mocked multi-case run_skill_distill must NOT promote when regression case fails
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill_file = root / "local_research_skill.md"
+            original_skill = "# Skill\n<!-- DISTILLED_LESSONS_START -->\n<!-- DISTILLED_LESSONS_END -->\n"
+            skill_file.write_text(original_skill, encoding="utf-8")
+
+            def fake_prepare(*, pr_number: int, **kwargs) -> dict:
+                cdir = root / "runtime" / "distill" / "cases" / f"pr-{pr_number}"
+                cdir.mkdir(parents=True, exist_ok=True)
+                pkt = cdir / "packet.json"
+                pkt.write_text(json.dumps({"title": f"Paper {pr_number}", "body_markdown": "Body"}), encoding="utf-8")
+                (cdir / "initial_local.patch").write_text("diff a", encoding="utf-8")
+                (cdir / "approved_reference.patch").write_text("diff b", encoding="utf-8")
+                (cdir / "human_feedback.json").write_text("{}", encoding="utf-8")
+                meta = {
+                    "pr_number": pr_number,
+                    "pr_title": f"PR {pr_number}",
+                    "source_url": f"https://example.org/{pr_number}",
+                    "alert_name": "",
+                    "base_sha": "origin/main",
+                    "domain": "Natural Healing",
+                    "packet_path": str(pkt),
+                    "case_dir": str(cdir),
+                }
+                (cdir / "case.json").write_text(json.dumps(meta), encoding="utf-8")
+                return meta
+
+            def fake_publish(**kwargs) -> dict:
+                if kwargs["source"].endswith("/34"):
+                    return {"status": "validated_draft", "reason": None, "duration_seconds": 1.0, "plan_validation": {"ok": True}, "artifacts": {}}
+                return {"status": "needs_review", "reason": "deterministic_quality_gate_failed", "duration_seconds": 1.0, "plan_validation": {"ok": False}, "artifacts": {}}
+
+            def fake_judge(**kwargs) -> dict:
+                if kwargs["student_report"]["status"] == "validated_draft":
+                    return {"verdict": "match", "score": 9, "note": "great"}
+                return {"verdict": "broken", "score": 1, "note": "failed"}
+
+            with (
+                patch.object(sd, "prepare_distill_case", side_effect=fake_prepare),
+                patch.object(sd, "load_local_research_skill", return_value=(original_skill, skill_file, "abc123")),
+                patch.object(
+                    sd,
+                    "propose_skill_update",
+                    return_value={
+                        "lesson_title": "Test rule",
+                        "divergence_summary": "gap",
+                        "lesson_markdown": "- Do better.",
+                        "acceptance_criteria": ["valid"],
+                    },
+                ),
+                patch.object(sd, "configured_client_values", return_value=("http://127.0.0.1:8080/v1", "test-model")),
+                patch.object(sd, "run_local_publish", side_effect=fake_publish),
+                patch.object(sd, "judge_student_trial", side_effect=fake_judge),
+            ):
+                res = sd.run_skill_distill(
+                    pr_number=34,
+                    regression_prs=[35],
+                    content_repo=root,
+                    tools_root=root,
+                    promote=True,
+                    allow_unmerged=True,
+                )
+            self.assertFalse(res["promoted"])
+            self.assertEqual(res["suite_prs"], [34, 35])
+            self.assertEqual(res["suite_validated_cases"], 1)
+            self.assertEqual(res["suite_total_cases"], 2)
+            self.assertEqual(skill_file.read_text(encoding="utf-8"), original_skill)
+            self.assertTrue(Path(res["report_markdown_path"]).is_file())
+            self.assertTrue(Path(res["report_json_path"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

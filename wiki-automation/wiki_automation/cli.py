@@ -1824,7 +1824,7 @@ def pr_revise_command(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def distill_pr_command(args: argparse.Namespace) -> dict[str, Any]:
-    from .skill_distill import run_skill_distill
+    from .skill_distill import parse_pr_number_list, run_skill_distill
 
     return run_skill_distill(
         pr_number=args.pr,
@@ -1837,6 +1837,11 @@ def distill_pr_command(args: argparse.Namespace) -> dict[str, Any]:
         allow_unmerged=args.allow_unmerged,
         repo_slug=args.repo,
         trace_path=Path(args.trace).expanduser().resolve() if args.trace else None,
+        regression_prs=parse_pr_number_list(args.regression_prs),
+        use_all_cases=args.use_all_cases,
+        compare_baseline=args.compare_baseline,
+        prepare_only=args.prepare_only,
+        max_case_drop=args.max_case_drop,
     )
 
 
@@ -3039,6 +3044,33 @@ def build_parser() -> argparse.ArgumentParser:
     distill_pr_parser.add_argument("--allow-unmerged", action="store_true", help="Allow distilling from an unmerged PR for offline testing.")
     distill_pr_parser.add_argument("--repo", default="wikip-co/content", help="GitHub repository slug.")
     distill_pr_parser.add_argument("--trace", default="", help="Optional explicit RevisionTrace JSON path.")
+    distill_pr_parser.add_argument(
+        "--regression-prs",
+        action="append",
+        default=[],
+        help="Additional PR numbers (comma-separated or repeated) to evaluate as a multi-case regression set.",
+    )
+    distill_pr_parser.add_argument(
+        "--use-all-cases",
+        action="store_true",
+        help="Include all prepared cases in runtime/distill/cases/ in the regression evaluation.",
+    )
+    distill_pr_parser.add_argument(
+        "--compare-baseline",
+        action="store_true",
+        help="Evaluate the current canonical skill on the regression set before evaluating the candidate skill.",
+    )
+    distill_pr_parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Prepare/refresh offline distill cases for the specified PRs without running LLM calls.",
+    )
+    distill_pr_parser.add_argument(
+        "--max-case-drop",
+        type=int,
+        default=1,
+        help="Maximum allowed per-case score drop vs baseline before failing the regression gate.",
+    )
 
     return parser
 
