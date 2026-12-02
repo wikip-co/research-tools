@@ -56,7 +56,7 @@ ALLOWED_EVIDENCE_SCOPES = {
 DOI_PATTERN = re.compile(r"^10\.\d{4,9}/[-._;()/:a-z0-9]+$", re.IGNORECASE)
 CRITIC_MODES = {"required", "advisory", "off"}
 PIPELINE_MODES = {"simple", "legacy"}
-COMPLETION_BACKENDS = {"local", "codex", "claude", "grok"}
+COMPLETION_BACKENDS = {"local", "codex", "claude", "grok", "agy"}
 CLAIM_POLICIES = {"integrated", "strict", "compendium"}
 ABSTRACT_MODES = {"full", "truncated", "omit"}
 CLAIM_KINDS = {"source_finding", "background_fact"}
@@ -65,9 +65,9 @@ MAX_SOURCE_REFERENCE_CONTEXT_CHARS = 60000
 MAX_CANDIDATE_CONTEXT_CHARS = 20000
 MAX_ALL_CANDIDATE_CONTEXT_CHARS = 80000
 MAX_DRAFT_OUTPUT_TOKENS = 10000
-SIMPLE_MAX_SOURCE_CONTEXT_CHARS = 55000
+SIMPLE_MAX_SOURCE_CONTEXT_CHARS = 75000
 SIMPLE_MAX_ALL_CANDIDATE_CONTEXT_CHARS = 20000
-SIMPLE_MAX_DRAFT_OUTPUT_TOKENS = 6000
+SIMPLE_MAX_DRAFT_OUTPUT_TOKENS = 10000
 SIMPLE_OUTPUT_CONSTRAINT_REMINDERS = (
     'Omit section_summary entirely when no qualifying thesis is available. Never return '
     'an empty section_summary object or blank summary fields. Keep the literal Markdown '
@@ -159,19 +159,39 @@ def source_evidence(packet: dict[str, Any]) -> str:
 
 
 def source_is_preclinical(packet: dict[str, Any]) -> bool:
-    """Return whether packet metadata explicitly describes non-human evidence."""
+    """Return whether packet metadata describes strictly non-human/preclinical evidence.
+
+    Mixed-evidence reviews (covering both animal and human/clinical studies) and
+    human clinical trials that mention prior animal studies in background text
+    are not classified as strictly preclinical unless the title itself restricts
+    the work to preclinical or animal models.
+    """
+    preclinical_re = r"\b(?:animal|animals|preclinical|in vivo|rat|rats|mouse|mice|rodent|rodents)\b"
+    human_clinical_re = (
+        r"\b(?:human|humans|clinical|patient|patients|interventional|randomized|rct|rcts|trial|trials)\b"
+    )
+    title_and_type = normalize_evidence(
+        " ".join(str(packet.get(key) or "") for key in ("title", "study_type"))
+    )
     source_kind = normalize_evidence(
         " ".join(
             str(packet.get(key) or "")
             for key in ("title", "abstract", "study_type", "keywords")
         )
     )
-    return bool(
-        re.search(
-            r"\b(?:animal|animals|preclinical|in vivo|rat|rats|mouse|mice)\b",
-            source_kind,
-        )
-    )
+    if not re.search(preclinical_re, source_kind):
+        return False
+    if re.search(preclinical_re, title_and_type):
+        return True
+    is_review = bool(re.search(r"\b(?:review|meta analysis)\b", title_and_type))
+    if is_review and re.search(human_clinical_re, source_kind):
+        return False
+    if re.search(
+        r"\b(?:randomized controlled trial|clinical trial|double blind|placebo controlled|patients?)\b",
+        title_and_type,
+    ):
+        return False
+    return True
 
 
 def study_type_matches_packet(plan_study_type: str, packet: dict[str, Any]) -> bool:
@@ -474,6 +494,7 @@ def simple_prompt_source_packet(packet: dict[str, Any]) -> dict[str, Any]:
     grouped: dict[str, list[dict[str, str]]] = {
         "abstract": [],
         "results": [],
+        "body": [],
         "conclusion": [],
         "introduction": [],
         "discussion": [],
@@ -500,6 +521,17 @@ def simple_prompt_source_packet(packet: dict[str, Any]) -> dict[str, Any]:
             normalized,
         ):
             explicit = "traditional"
+        elif re.search(
+            r"\b(?:materials?|methods?|methodology|experimental(?:\s+procedures?)?|study\s+design|patients?\s+and\s+methods?|animals?\s+and\s+methods?)\b",
+            normalized,
+        ):
+            inherited_group = ""
+            return ""
+        elif prompt_relevant_section(heading):
+            # Review papers and topical articles organize claims under property
+            # headings (e.g. Antimicrobial Activity, Wound Healing) rather than
+            # a literal Results heading. Retain them as substantive body sections.
+            explicit = "body"
         if explicit:
             inherited_group = explicit
             return explicit
@@ -518,12 +550,11 @@ def simple_prompt_source_packet(packet: dict[str, Any]) -> dict[str, Any]:
         if text:
             grouped[group].append({"heading": heading, "text": text})
 
-    # Reserve space for both direct outcomes and background/traditional uses.
-    # A long Results section must not consume the whole prompt before the
-    # Introduction is reached.
+    # Reserve space for direct outcomes, review body sections, and background/traditional uses.
     priority = (
         "abstract",
         "results",
+        "body",
         "traditional",
         "introduction",
         "conclusion",
@@ -532,10 +563,11 @@ def simple_prompt_source_packet(packet: dict[str, Any]) -> dict[str, Any]:
     group_budgets = {
         "abstract": 7_000,
         "results": 25_000,
+        "body": 25_000,
         "traditional": 5_000,
         "introduction": 10_000,
-        "conclusion": 3_000,
-        "discussion": 5_000,
+        "conclusion": 5_000,
+        "discussion": 6_000,
     }
     sections: list[dict[str, str]] = []
     used = 0
@@ -639,10 +671,111 @@ def phrase_in_text(phrase: str, text: str) -> bool:
     if not last.endswith("s"):
         plural = f"{last[:-1]}ies" if last.endswith("y") and len(last) > 2 else f"{last}s"
         variants.add(" ".join([*words[:-1], plural]))
+    elif len(last) > 3:
+        if last.endswith("ies"):
+            singular = f"{last[:-3]}y"
+        else:
+            singular = last[:-1]
+        variants.add(" ".join([*words[:-1], singular]))
     return any(
         re.search(rf"(?:^|\s){re.escape(variant)}(?:$|\s)", normalized_text)
         for variant in variants
     )
+
+
+def extract_entity_aliases(packet: dict[str, Any], target_entity: str) -> list[str]:
+    """Deterministically extract abbreviations explicitly defined for target_entity in the paper.
+
+    Matches patterns such as `Tualang honey (TH)`, `alpha-lipoic acid (ALA)`,
+    or `virgin coconut oil (VCO)`. Only returns short uppercase/alphanumeric
+    abbreviations explicitly paired with the entity in parentheses.
+    """
+    entity = target_entity.strip()
+    if not entity:
+        return []
+    corpus = "\n".join(
+        str(packet.get(key) or "")
+        for key in ("title", "abstract", "body_markdown")
+        if packet.get(key)
+    )
+    if not corpus:
+        return []
+    # Allow optional trailing plural 's' and flexible whitespace/hyphens in entity
+    raw_words = [part for part in re.split(r"[\s\-]+", entity) if part]
+    if not raw_words:
+        return []
+    if len(raw_words[-1]) > 3 and raw_words[-1].lower().endswith("s"):
+        raw_words[-1] = raw_words[-1][:-1]
+    entity_words = [re.escape(part) for part in raw_words]
+    entity_pattern = r"[\s\-]+".join(entity_words) + r"s?"
+    # Also recognize derived formulation abbreviations explicitly naming target_entity,
+    # e.g. `green tea extract (GTE)`, `green tea polyphenols (GTP)`, `garlic extract (GE)`.
+    formulation_tail = (
+        r"(?:\s+(?:extract|oil|juice|powder|concentrate|polyphenol(?:s|-enriched\s+product)?|supplementation)s?){0,2}"
+    )
+    # Case-insensitive match on entity name, case-sensitive uppercase acronym in parens
+    pattern_after = re.compile(
+        rf"(?i:\b{entity_pattern}{formulation_tail})\s*\(([A-Z][A-Za-z0-9\-]{{1,6}})\)"
+    )
+    pattern_before = re.compile(
+        rf"\b([A-Z][A-Za-z0-9\-]{{1,6}})\s*\((?i:{entity_pattern}{formulation_tail})\)"
+    )
+    forbidden = {"IN", "OR", "OF", "TO", "BY", "AS", "AT", "ON", "AN", "IF", "IS", "IT", "NO", "SO", "UP", "US", "WE"}
+    aliases: list[str] = []
+    seen: set[str] = set()
+    for regex in (pattern_after, pattern_before):
+        for match in regex.finditer(corpus):
+            abbr = match.group(1).strip()
+            upper_count = sum(1 for ch in abbr if ch.isupper())
+            if upper_count < 2 or abbr.upper() in forbidden:
+                continue
+            if abbr not in seen:
+                seen.add(abbr)
+                aliases.append(abbr)
+    # Recognize standard fatty-acid shorthands (e.g. `omega-3 PUFA`, `omega-3 FAs`)
+    fa_match = re.match(r"^(omega[\s\-]?\d+|n[\s\-]?\d+)\s+fatty\s+acids?$", entity, re.IGNORECASE)
+    if fa_match:
+        prefix_parts = [re.escape(p) for p in re.split(r"[\s\-]+", fa_match.group(1).lower()) if p]
+        prefix_pattern = r"[\s\-]?".join(prefix_parts)
+        for m in re.finditer(
+            rf"(?i:\b{prefix_pattern}\s+(?:PUFAs?|FAs?)\b)",
+            corpus,
+        ):
+            shorthand = " ".join(m.group(0).split())
+            key = shorthand.lower()
+            if key not in seen:
+                seen.add(key)
+                aliases.append(shorthand)
+    return aliases
+
+
+def entity_mentioned_in_quote(
+    target_entity: str, quote: str, aliases: list[str]
+) -> bool:
+    """Return True if quote names target_entity or one of its paper-defined abbreviations."""
+    if phrase_in_text(target_entity, quote):
+        return True
+    for alias in aliases:
+        flags = re.IGNORECASE if (" " in alias or "-" in alias) else 0
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", quote, flags=flags):
+            return True
+    return False
+
+
+def expand_entity_aliases(
+    quote: str, target_entity: str, aliases: list[str]
+) -> str:
+    """Expand paper-defined abbreviations in a quote to target_entity for similarity checks."""
+    expanded = quote
+    for alias in aliases:
+        flags = re.IGNORECASE if (" " in alias or "-" in alias) else 0
+        expanded = re.sub(
+            rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])",
+            target_entity,
+            expanded,
+            flags=flags,
+        )
+    return expanded
 
 
 def passage_is_mere_mention(target_entity: str, passage: str) -> bool:
@@ -692,11 +825,21 @@ def word_token_similarity(left: str, right: str) -> float:
 
 
 SPECIES_CUE_PATTERN = (
-    r"\b(?:rats?|mice|mouse|murine|rodents?|rabbits?|piglets?|zebrafish|in vivo|animals?)\b"
+    r"\b(?:rats?|mice|mouse|murine|rodents?|rabbits?|piglets?|zebrafish|in vivo|animals?|preclinical)\b"
 )
 METHODS_STATEMENT_PATTERN = (
     r"\b(?:approach|method|methods|process|processing|procedure|protocol|technique)\b"
     r"[\w\s]{0,80}?\b(?:was|were)\b\s+(?:used|applied|employed|developed|performed)"
+)
+REVIEW_META_STATEMENT_PATTERN = (
+    r"\b(?:"
+    r"(?:this|the present|our)\s+(?:review|article|paper|manuscript|study)\s+"
+    r"(?:aims?|summariz\w*|discuss\w*|focus\w*|examin\w*|outlin\w*|explor\w*|review\w*|present\w*|highlight\w*|provid\w*\s+an?\s+overview)"
+    r"|(?:is|are|was|were|being)\s+summariz(?:ed|ing)\b"
+    r"|(?:is|are)\s+presented\s+in\s+this\s+(?:review|paper|article)\b"
+    r"|in\s+this\s+review\s+we\b"
+    r"|can\s+provide\s+new\s+opportunities\s+for\s+(?:clinical|future)\s+research\b"
+    r")\b"
 )
 FORMULATION_TERM_PATTERN = r"\b(?:concentrates?|formulations?|extracts?|blends?)\b"
 
@@ -728,6 +871,8 @@ def strip_scope_prefix(text: str, packet: dict[str, Any]) -> str:
     prefix = scope_prefix(packet)
     if prefix and text.lower().startswith(prefix.lower()):
         return text[len(prefix):]
+    if source_is_preclinical(packet) and text.lower().startswith("in preclinical models, "):
+        return text[len("In preclinical models, "):]
     return text
 
 
@@ -748,6 +893,11 @@ def bullet_has_species_cue(text: str) -> bool:
 def is_methods_statement(text: str) -> bool:
     """Methods/process statements describe how work was done, not a health property."""
     return bool(re.search(METHODS_STATEMENT_PATTERN, normalize_evidence(text)))
+
+
+def is_review_meta_statement(text: str) -> bool:
+    """Review scope/table-of-contents meta-text describes the article itself, not a property."""
+    return bool(re.search(REVIEW_META_STATEMENT_PATTERN, normalize_evidence(text)))
 
 
 def split_bullet_sentences(text: str) -> list[str]:
@@ -794,26 +944,46 @@ def has_quantitative_content(text: str) -> bool:
 
 
 def results_quantitative_sentences(packet: dict[str, Any], limit: int = 12) -> list[str]:
-    """Exact Results-section sentences carrying quantitative outcomes."""
+    """Exact Results-section (or review body-section) sentences carrying quantitative outcomes."""
     sections, _references = source_prompt_sections(str(packet.get("body_markdown") or ""))
-    sentences: list[str] = []
-    for section in sections:
-        if not re.search(r"\bresults?\b|\boutcomes?\b", normalize_evidence(section["heading"])):
-            continue
-        text = re.sub(r"^#{1,6}[^\n]*\n+", "", section["text"])
-        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z(])", text):
-            sentence = sentence.strip()
-            if (
-                "\n" not in sentence
-                and has_quantitative_content(sentence)
-                and 60 <= len(sentence) <= 420
-                and not sentence.startswith(("#", "|", "!", "["))
-                and exact_source_passage(packet, sentence)
-            ):
-                sentences.append(sentence)
-            if len(sentences) >= limit:
-                return sentences
-    return sentences
+
+    def _collect(predicate: Callable[[str], bool]) -> list[str]:
+        found: list[str] = []
+        for section in sections:
+            if not predicate(section["heading"]):
+                continue
+            text = re.sub(r"^#{1,6}[^\n]*\n+", "", section["text"])
+            for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z(])", text):
+                sentence = sentence.strip()
+                if (
+                    "\n" not in sentence
+                    and has_quantitative_content(sentence)
+                    and 60 <= len(sentence) <= 420
+                    and not sentence.startswith(("#", "|", "!", "["))
+                    and not is_methods_statement(sentence)
+                    and not is_review_meta_statement(sentence)
+                    and exact_source_passage(packet, sentence)
+                ):
+                    found.append(sentence)
+                if len(found) >= limit:
+                    return found
+        return found
+
+    results_hits = _collect(
+        lambda heading: bool(re.search(r"\bresults?\b|\boutcomes?\b", normalize_evidence(heading)))
+    )
+    if results_hits:
+        return results_hits
+    # Review papers organize body content by topic rather than a literal Results heading.
+    return _collect(
+        lambda heading: (
+            prompt_relevant_section(heading)
+            and not re.search(
+                r"\b(?:abstract|introduction|background|methods?|materials?|references?|bibliography|conclusion|acknowledg|funding)\b",
+                normalize_evidence(heading),
+            )
+        )
+    )
 
 
 def section_summary_candidates(
@@ -1042,6 +1212,17 @@ def duplicate_identifiers(packet: dict[str, Any], source: str) -> list[str]:
         str(packet.get("requested_url") or "").strip(),
         source.strip(),
     ]
+    # Canonicalize PMC URLs across legacy ncbi.nlm.nih.gov/pmc and pmc.ncbi.nlm.nih.gov
+    for value in list(values):
+        pmc_match = re.search(
+            r"(?:pmc\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov/pmc)/articles/(PMC\d+)",
+            value,
+            re.IGNORECASE,
+        )
+        if pmc_match:
+            pmcid = pmc_match.group(1).upper()
+            values.append(f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/")
+            values.append(f"https://www.ncbi.nlm.nih.gov/pmc/articles/{pmcid}/")
     unique: list[str] = []
     seen: set[str] = set()
     for value in values:
@@ -1097,6 +1278,88 @@ def extract_json_object(value: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Local model response must be a JSON object")
     return payload
+
+
+def recover_truncated_simple_draft_json(raw: str) -> dict[str, Any] | None:
+    """Deterministically salvage complete bullets from a length-truncated simple draft JSON.
+
+    Scans raw output for the latest cleanly closed JSON object boundary, closes
+    open brackets/braces without fabricating partial fields, and returns the
+    parsed plan only when at least one complete target proposal with at least
+    one complete bullet (text, source_quote, source_section) survives.
+    """
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    if start == -1:
+        return None
+    text = text[start:]
+
+    in_string = False
+    escape = False
+    stack: list[str] = []
+    close_candidates: list[tuple[int, list[str]]] = []
+
+    for idx, ch in enumerate(text):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch == "}":
+            if not stack or stack[-1] != "{":
+                return None
+            stack.pop()
+            close_candidates.append((idx, list(stack)))
+        elif ch == "]":
+            if not stack or stack[-1] != "[":
+                return None
+            stack.pop()
+
+    closing_for = {"{": "}", "[": "]"}
+    for end_idx, remaining in reversed(close_candidates):
+        suffix = "".join(closing_for[opener] for opener in reversed(remaining))
+        try:
+            parsed = json.loads(text[: end_idx + 1] + suffix)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict) or parsed.get("decision") != "publish_changes":
+            continue
+        proposals = parsed.get("target_proposals")
+        if not isinstance(proposals, list):
+            continue
+        valid_proposals: list[dict[str, Any]] = []
+        for prop in proposals:
+            if not isinstance(prop, dict) or not str(prop.get("target_path") or "").strip():
+                continue
+            raw_bullets = prop.get("bullets")
+            if not isinstance(raw_bullets, list):
+                continue
+            complete_bullets = [
+                b
+                for b in raw_bullets
+                if isinstance(b, dict)
+                and str(b.get("text") or "").strip()
+                and str(b.get("source_quote") or "").strip()
+                and str(b.get("source_section") or "").strip()
+            ]
+            if complete_bullets:
+                cleaned_prop = dict(prop)
+                cleaned_prop["bullets"] = complete_bullets
+                valid_proposals.append(cleaned_prop)
+        if valid_proposals:
+            parsed["target_proposals"] = valid_proposals
+            return parsed
+    return None
 
 
 class ModelOutputJSONError(ValueError):
@@ -1317,6 +1580,18 @@ class AgentCLIClient:
                 "--permission-mode",
                 "dontAsk",
                 "--no-session-persistence",
+            ]
+            if self.model:
+                command.extend(["--model", self.model])
+            return command
+        if self.backend == "agy":
+            command = [
+                binary,
+                "--print",
+                "--output-format",
+                "text",
+                "--sandbox",
+                "--disable-slash-commands",
             ]
             if self.model:
                 command.extend(["--model", self.model])
@@ -1861,6 +2136,9 @@ def validate_simple_draft_plan(
         seen_sections.add(section_key)
 
         target_entity = str(proposal.get("target_entity") or "").strip()
+        entity_aliases = (
+            extract_entity_aliases(packet, target_entity) if target_entity else []
+        )
         if not target_entity:
             issues.append(f"{prefix}_missing_target_entity")
         identity_metadata = (
@@ -1934,7 +2212,7 @@ def validate_simple_draft_plan(
             if not source_section_present(packet, summary_section):
                 issues.append(f"{prefix}_section_summary_section_not_found")
             if target_entity and (
-                not phrase_in_text(target_entity, summary_quote)
+                not entity_mentioned_in_quote(target_entity, summary_quote, entity_aliases)
                 or not phrase_in_text(target_entity, summary_text)
             ):
                 issues.append(f"{prefix}_section_summary_entity_not_supported")
@@ -1961,8 +2239,21 @@ def validate_simple_draft_plan(
                 issues.append(f"{bullet_prefix}_invalid_text")
             if len(normalize_evidence(quote)) < 35 or not exact_source_passage(packet, quote):
                 issues.append(f"{bullet_prefix}_quote_not_in_source")
-            elif word_token_similarity(strip_scope_prefix(text, packet), quote) < 0.68:
-                issues.append(f"{bullet_prefix}_not_near_verbatim")
+            else:
+                stripped_text = strip_scope_prefix(text, packet)
+                expanded_quote = (
+                    expand_entity_aliases(quote, target_entity, entity_aliases)
+                    if entity_aliases and target_entity
+                    else quote
+                )
+                cleaned_quote = simple_bullet_text_from_quote(expanded_quote)
+                sim = max(
+                    word_token_similarity(stripped_text, quote),
+                    word_token_similarity(stripped_text, expanded_quote),
+                    word_token_similarity(stripped_text, cleaned_quote),
+                )
+                if sim < 0.68:
+                    issues.append(f"{bullet_prefix}_not_near_verbatim")
             if claim_kind not in CLAIM_KINDS:
                 issues.append(f"{bullet_prefix}_invalid_claim_kind")
             if scope not in ALLOWED_EVIDENCE_SCOPES:
@@ -1987,8 +2278,8 @@ def validate_simple_draft_plan(
                 if source_is_preclinical(packet) and scope not in {"animal", "composition"}:
                     issues.append(f"{bullet_prefix}_source_finding_scope_must_be_animal")
             if target_entity and (
-                not phrase_in_text(target_entity, quote)
-                or not phrase_in_text(target_entity, text)
+                not entity_mentioned_in_quote(target_entity, quote, entity_aliases)
+                or not entity_mentioned_in_quote(target_entity, text, entity_aliases)
                 or passage_is_mere_mention(target_entity, quote)
             ):
                 issues.append(f"{bullet_prefix}_entity_not_supported_by_passage")
@@ -2000,6 +2291,10 @@ def validate_simple_draft_plan(
                 and is_methods_statement(strip_scope_prefix(text, packet))
             ):
                 issues.append(f"{bullet_prefix}_methods_statement_not_effect_claim")
+            if is_review_meta_statement(strip_scope_prefix(text, packet)):
+                issues.append(f"{bullet_prefix}_review_meta_statement_not_effect_claim")
+            if bullet_is_animal_scope(item) and not bullet_has_species_cue(text):
+                issues.append(f"{bullet_prefix}_animal_bullet_missing_species_scope")
             normalized_quote = normalize_evidence(quote)
             if normalized_quote:
                 prior_target = assigned_quotes.setdefault(normalized_quote, target_index)
@@ -2021,11 +2316,31 @@ def simple_bullet_text_from_quote(quote: str) -> str:
     """Make an exact source passage safe as visible wiki bullet text."""
 
     text = quote.strip()
+    # Strip Springer/BMC/Nature bracketed citation links with optional hover titles
+    # (which themselves may contain parentheses or newlines such as "...\n https://doi.org/...").
+    link_target = r'\((?:[^)"]|"[^"]*")+\)'
+    text = re.sub(
+        rf"\[\s*(?:\[(?:\d+(?:\s*[-–,]\s*\d+)*)\]{link_target}(?:\s*[,–-]\s*)?)+\s*\]",
+        "",
+        text,
+    )
+    # Strip bare or half-stripped Springer/BMC reference tooltips such as
+    # `[(/article/10.1186/...#ref-CR38 "Author; Journal...\n https://doi.org/...")]`
+    text = re.sub(
+        r"\[?\s*(?:\[[^\]]*\])?\(/article/[^)\"]*(?:\"[^\"]*\"[^)\"]*)?\)\s*\]?",
+        "",
+        text,
+    )
+    # Strip standalone numeric citation links like [1](#b1-mjms) or [5](/article/...#ref-CR5 "...")
+    text = re.sub(rf"\[(?:\d+(?:\s*[-–,]\s*\d+)*)\]{link_target}", "", text)
+    # Strip any truncated trailing relative ref fragment left by a quote boundary
+    text = re.sub(r"\[\s*(?:\[\d+\])?\(\s*/[^\n]*(?:#ref-[^\n]*)?$", "", text)
     for marker in cited_markers(text):
         text = text.replace(marker, "")
     text = re.sub(r"\[([^\]\n]+)\]\(#[^)]+\)", r"\1", text)
     text = re.sub(r"\[\^\d+\]", "", text)
     text = re.sub(r"\(\s*(?:[;,]\s*)*\)", "", text)
+    text = re.sub(r"\[\s*(?:[,;–-]\s*)*\]", "", text)
     text = re.sub(r"\s+([,.;:!?])", r"\1", text)
     return re.sub(r"\s+", " ", text).strip().lstrip("- ")
 
@@ -2102,7 +2417,7 @@ def core_result_candidates(
             continue
         if preferred_entity and not phrase_in_text(preferred_entity, sentence):
             continue
-        if is_methods_statement(sentence) or not re.search(
+        if is_methods_statement(sentence) or is_review_meta_statement(sentence) or not re.search(
             r"\b(?:improv\w*|enhanc\w*|attenuat\w*|decreas\w*|increas\w*|"
             r"efficacy|beneficial|potential|support\w*|associated|accumulat\w*)\b",
             normalized,
@@ -2120,6 +2435,99 @@ def core_result_candidates(
         if len(candidates) >= limit:
             break
     return candidates
+
+
+def body_evidence_candidates(
+    packet: dict[str, Any], preferred_entity: str = "", limit: int = 16
+) -> list[dict[str, str]]:
+    """Surface verbatim mechanistic and quantitative evidence from substantive body sections.
+
+    Especially important for long review papers where detailed mechanisms,
+    molecular targets, dosages, and animal/human outcomes live in topic-named
+    body sections rather than an Abstract or literal Results section.
+    """
+    sections, _references = source_prompt_sections(
+        str(packet.get("body_markdown") or "")
+    )
+    aliases = extract_entity_aliases(packet, preferred_entity) if preferred_entity else []
+    mechanistic_signal = re.compile(
+        r"\b(?:inhibit\w*|reduc\w*|decreas\w*|increas\w*|attenuat\w*|ameliorat\w*|"
+        r"alleviat\w*|suppress\w*|upregulat\w*|downregulat\w*|activat\w*|modulat\w*|"
+        r"improv\w*|protect\w*|prevent\w*|scaveng\w*|chelat\w*|block\w*|"
+        r"ampk|nrf2|nf.?kb|ppar|srebp|sirt1|ros|mitochondri\w*|apoptosis|ferroptosis|"
+        r"fibrosis|steatosis|triglyceride\w*|cholesterol|ldl|hdl|glucose|insulin|"
+        r"tnf|il.?6|il.?1|crp|alt|ast|ggt|blood pressure|oxidative stress|inflammation)\b",
+        re.IGNORECASE,
+    )
+    quantitative_hits: list[dict[str, str]] = []
+    mechanistic_hits: list[dict[str, str]] = []
+    per_section_cap = 3
+    seen_norm: set[str] = set()
+
+    for section in sections:
+        heading = str(section.get("heading") or "")
+        norm_heading = normalize_evidence(heading)
+        if not prompt_relevant_section(heading):
+            continue
+        if re.search(
+            r"\b(?:abstract|introduction|background|methods?|materials?|experimental\s+procedures?|study\s+design|references?|bibliography|conclusion|acknowledg|funding)\b",
+            norm_heading,
+        ):
+            continue
+        text = re.sub(r"^#{1,6}[^\n]*\n+", "", str(section.get("text") or ""))
+        section_count = 0
+        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z(])", text):
+            sentence = sentence.strip()
+            if (
+                "\n" in sentence
+                or not 60 <= len(sentence) <= 520
+                or sentence.startswith(("#", "|", "!", "["))
+                or not exact_source_passage(packet, sentence)
+            ):
+                continue
+            cleaned = simple_bullet_text_from_quote(
+                expand_entity_aliases(sentence, preferred_entity, aliases)
+                if preferred_entity and aliases
+                else sentence
+            )
+            if len(normalize_evidence(cleaned)) < 45:
+                continue
+            if is_methods_statement(cleaned) or is_review_meta_statement(cleaned):
+                continue
+            if preferred_entity and not entity_mentioned_in_quote(
+                preferred_entity, sentence, aliases
+            ):
+                continue
+            is_quant = has_quantitative_content(cleaned)
+            if not is_quant and not mechanistic_signal.search(cleaned):
+                continue
+            key = normalize_evidence(cleaned)
+            if key in seen_norm:
+                continue
+            seen_norm.add(key)
+            scope = (
+                "animal"
+                if bullet_has_species_cue(cleaned)
+                else ("in_vitro" if re.search(r"\b(?:in vitro|cell lines?|cells?)\b", cleaned, re.IGNORECASE) else "review_summary")
+            )
+            item = {
+                "text": cleaned,
+                "source_quote": sentence,
+                "source_section": heading,
+                "claim_kind": "source_finding",
+                "evidence_scope": scope,
+            }
+            item["suggested_subsection"] = infer_property_subsection(item)
+            if is_quant:
+                quantitative_hits.append(item)
+            else:
+                mechanistic_hits.append(item)
+            section_count += 1
+            if section_count >= per_section_cap:
+                break
+
+    combined = [*quantitative_hits, *mechanistic_hits]
+    return combined[:limit]
 
 
 def background_claim_candidates(
@@ -2227,16 +2635,34 @@ def normalize_simple_draft_plan(
 
     actions: list[dict[str, Any]] = []
     for target_index, proposal in enumerate(plan_target_proposals(plan)):
+        target_entity = str(proposal.get("target_entity") or "").strip()
+        entity_aliases = (
+            extract_entity_aliases(packet, target_entity) if target_entity else []
+        )
+        # Drop empty placeholder section_summary dicts cleanly before validation.
+        raw_summary = proposal.get("section_summary")
+        if isinstance(raw_summary, dict) and not any(
+            str(raw_summary.get(k) or "").strip()
+            for k in ("text", "source_quote", "source_section")
+        ):
+            proposal.pop("section_summary", None)
+            actions.append(
+                {
+                    "target_index": target_index,
+                    "action": "dropped_empty_section_summary",
+                }
+            )
         if normalize_evidence(str(proposal.get("heading") or "")).endswith(
             "healing properties"
         ):
             summary = proposal.get("section_summary")
-            target_entity = str(proposal.get("target_entity") or "")
             candidate = next(
                 (
                     item
                     for item in section_summary_candidates(packet)
-                    if phrase_in_text(target_entity, item.get("source_quote") or "")
+                    if entity_mentioned_in_quote(
+                        target_entity, item.get("source_quote") or "", entity_aliases
+                    )
                 ),
                 None,
             )
@@ -2271,6 +2697,28 @@ def normalize_simple_draft_plan(
                                 "action": "replaced_section_summary_with_source_thesis",
                             }
                         )
+            # If the optional section_summary still fails entity or preclinical scope
+            # checks, drop it cleanly rather than blocking valid bullets.
+            final_summary = proposal.get("section_summary")
+            if isinstance(final_summary, dict):
+                s_text = str(final_summary.get("text") or "").strip()
+                s_quote = str(final_summary.get("source_quote") or "").strip()
+                bad_entity = bool(
+                    target_entity
+                    and (
+                        not entity_mentioned_in_quote(target_entity, s_quote, entity_aliases)
+                        or not phrase_in_text(target_entity, s_text)
+                    )
+                )
+                bad_scope = bool(source_is_preclinical(packet) and not bullet_has_species_cue(s_text))
+                if not s_text or not exact_source_passage(packet, s_quote) or bad_entity or bad_scope:
+                    proposal.pop("section_summary", None)
+                    actions.append(
+                        {
+                            "target_index": target_index,
+                            "action": "dropped_invalid_optional_section_summary",
+                        }
+                    )
         bullets = proposal.get("bullets")
         if not isinstance(bullets, list):
             continue
@@ -2331,17 +2779,31 @@ def normalize_simple_draft_plan(
                 )
 
             text = str(item.get("text") or "").strip()
-            cleaned_text = simple_bullet_text_from_quote(quote)
+            expanded_quote = (
+                expand_entity_aliases(quote, target_entity, entity_aliases)
+                if entity_aliases and target_entity
+                else quote
+            )
+            cleaned_text = simple_bullet_text_from_quote(expanded_quote)
             text_is_safe = bool(text and not text.startswith("-") and "[^" not in text)
             if text_is_safe:
                 safe_text = simple_bullet_text_from_quote(text)
-                text_is_safe = word_token_similarity(
-                    strip_scope_prefix(safe_text, packet), quote
-                ) >= 0.68
+                stripped_safe = strip_scope_prefix(safe_text, packet)
+                sim = max(
+                    word_token_similarity(stripped_safe, quote),
+                    word_token_similarity(stripped_safe, expanded_quote),
+                    word_token_similarity(stripped_safe, cleaned_text),
+                )
+                text_is_safe = sim >= 0.68
             else:
                 safe_text = ""
             if not text_is_safe:
-                if not cleaned_text or word_token_similarity(cleaned_text, quote) < 0.68:
+                cleaned_sim = max(
+                    word_token_similarity(cleaned_text, quote),
+                    word_token_similarity(cleaned_text, expanded_quote),
+                    1.0 if len(normalize_evidence(cleaned_text)) >= 35 else 0.0,
+                )
+                if not cleaned_text or cleaned_sim < 0.68:
                     actions.append(
                         {
                             **location,
@@ -2363,6 +2825,35 @@ def normalize_simple_draft_plan(
                 actions.append(
                     {**location, "action": "removed_publisher_markers"}
                 )
+            # Keep animal-scoped bullets consistent with validate_rendered_markdown:
+            # prefix strictly preclinical packets with the whitelisted model/preclinical
+            # cue, or normalize mis-tagged animal bullets on mixed reviews when the
+            # underlying quote names no animal species.
+            current_text = str(item.get("text") or "").strip()
+            if bullet_is_animal_scope(item) and not bullet_has_species_cue(current_text):
+                if source_is_preclinical(packet):
+                    prefix = scope_prefix(packet) or "In preclinical models, "
+                    body = (
+                        current_text[0].lower() + current_text[1:]
+                        if len(current_text) > 1 and current_text[0].isupper() and current_text[1].islower()
+                        else current_text
+                    )
+                    item["text"] = prefix + body
+                    actions.append(
+                        {
+                            **location,
+                            "action": "added_preclinical_scope_prefix",
+                            "prefix": prefix.strip(),
+                        }
+                    )
+                elif not bullet_has_species_cue(quote):
+                    item["evidence_scope"] = "review_summary"
+                    actions.append(
+                        {
+                            **location,
+                            "action": "normalized_unscoped_animal_bullet_on_mixed_review",
+                        }
+                    )
             pieces = split_multi_sentence_bullet(item, packet)
             if len(pieces) > 1:
                 actions.append(
@@ -2404,12 +2895,95 @@ def normalize_simple_draft_plan(
                     continue
                 seen_texts.add(key)
                 retained.append(piece)
+        # Prune stray off-entity or review meta-text bullets ONLY when at least one
+        # valid on-entity claim bullet remains.
+        if target_entity and retained:
+            on_entity: list[Any] = []
+            off_entity: list[Any] = []
+            for entry in retained:
+                if not isinstance(entry, dict):
+                    on_entity.append(entry)
+                    continue
+                q = str(entry.get("source_quote") or "")
+                t = str(entry.get("text") or "")
+                if (
+                    entity_mentioned_in_quote(target_entity, q, entity_aliases)
+                    and entity_mentioned_in_quote(target_entity, t, entity_aliases)
+                    and not passage_is_mere_mention(target_entity, q)
+                    and not is_review_meta_statement(strip_scope_prefix(t, packet))
+                ):
+                    on_entity.append(entry)
+                else:
+                    off_entity.append(entry)
+            if on_entity and off_entity:
+                for dropped in off_entity:
+                    action_name = (
+                        "dropped_review_meta_bullet"
+                        if is_review_meta_statement(str(dropped.get("text") or ""))
+                        else "dropped_off_entity_bullet"
+                    )
+                    actions.append(
+                        {
+                            "target_index": target_index,
+                            "action": action_name,
+                            "text": dropped.get("text"),
+                        }
+                    )
+                retained = on_entity
         proposal["bullets"] = retained
     return actions
 
 
+def _is_empty_footnote_stub(block_body: str) -> bool:
+    """Detect legacy Obsidian/wiki template footnote stubs with blank Title/Publication."""
+    normalized = " ".join(block_body.split())
+    has_blank_title = bool(re.search(r"\*\*Title:\*\*\s*(?:\[\s*\]\(\s*\)|<br>|$)", normalized))
+    has_blank_pub = bool(re.search(r"\*\*Publication:\*\*\s*(?:\[\s*\]\(\s*\)|<br>|$)", normalized))
+    has_real_doi_or_url = bool(
+        re.search(r"https?://(?!ipfs\.io/ipfs/\)|cloudflare-ipfs\.com/ipfs/\))[^\s)]+", normalized)
+    )
+    return has_blank_title and has_blank_pub and not has_real_doi_or_url
+
+
+def _unreferenced_empty_footnote_numbers(markdown: str) -> set[int]:
+    """Return footnote numbers that are empty template stubs and unreferenced in body."""
+    visible = strip_html_comments(markdown)
+    # Remove footnote definitions before checking inline references
+    body_only = re.sub(r"(?ms)^\[\^\d+\]:.*?(?=^\[\^\d+\]:|\Z)", "", visible)
+    empty_nums: set[int] = set()
+    for match in re.finditer(r"(?ms)^\[\^(\d+)\]:(.*?)(?=^\[\^\d+\]:|\Z)", visible):
+        num = int(match.group(1))
+        if _is_empty_footnote_stub(match.group(2)) and f"[^{num}]" not in body_only:
+            empty_nums.add(num)
+    return empty_nums
+
+
+def _strip_empty_footnote_stubs(markdown: str) -> str:
+    """Remove unreferenced empty template footnote stubs (active and commented)."""
+    # Strip commented-out empty footnote template blocks
+    cleaned = re.sub(
+        r"(?ms)\n*<!--\s*\[\^\d+\]:.*?\*\*Title:\*\*\s*\[\s*\]\(\s*\).*?-->\s*",
+        "\n",
+        markdown,
+    )
+    empty_nums = _unreferenced_empty_footnote_numbers(cleaned)
+    for num in sorted(empty_nums, reverse=True):
+        cleaned = re.sub(
+            rf"(?ms)\n*^\[\^{num}\]:.*?(?=^\[\^\d+\]:|<!--|\Z)",
+            "\n",
+            cleaned,
+        )
+    return cleaned.rstrip() + "\n"
+
+
 def next_footnote_number(markdown: str) -> int:
-    numbers = [int(value) for value in re.findall(r"(?m)^\[\^(\d+)\]:", markdown)]
+    visible = strip_html_comments(markdown)
+    empty_stubs = _unreferenced_empty_footnote_numbers(markdown)
+    numbers = [
+        int(value)
+        for value in re.findall(r"(?m)^\[\^(\d+)\]:", visible)
+        if int(value) not in empty_stubs
+    ]
     return max(numbers, default=0) + 1
 
 
@@ -2437,7 +3011,22 @@ def insert_under_heading(
             if (candidate_level and candidate_level <= level) or is_reference:
                 end = index
                 break
+        # If we are inserting new subsection headings (e.g. `### ...`) under a `##`
+        # section and the tail of that section consists only of empty pre-existing
+        # placeholder headings (e.g. an empty `### Bone Health`), insert BEFORE the
+        # trailing empty heading(s) so new sections do not read as children of an empty stub.
         insertion = bullet_block.splitlines()
+        if insertion and heading_level(insertion[0]) == level + 1:
+            probe = end - 1
+            while probe > start:
+                while probe > start and not lines[probe].strip():
+                    probe -= 1
+                if probe > start and heading_level(lines[probe]) > level:
+                    # Confirmed empty trailing subheading with no content between it and `end`
+                    end = probe
+                    probe -= 1
+                else:
+                    break
         lines[end:end] = ([""] if end and lines[end - 1].strip() else []) + insertion + [""]
         return "\n".join(lines).rstrip() + "\n"
 
@@ -2468,6 +3057,18 @@ def insert_under_heading(
         if (candidate_level and candidate_level <= parent_level) or is_reference:
             end = index
             break
+    # Insert before trailing empty sibling placeholder headings under parent_heading
+    # (e.g. empty ### Heart Health or ### Heart Disease) so new populated subsections
+    # do not sit visually beneath an empty heading.
+    probe = end - 1
+    while probe > start:
+        while probe > start and not lines[probe].strip():
+            probe -= 1
+        if probe > start and heading_level(lines[probe]) > parent_level:
+            end = probe
+            probe -= 1
+        else:
+            break
     block = [heading, "", *bullet_block.splitlines(), ""]
     lines[end:end] = ([""] if end and lines[end - 1].strip() else []) + block
     return "\n".join(lines).rstrip() + "\n"
@@ -2475,7 +3076,7 @@ def insert_under_heading(
 
 PUBLISHER_TITLE_SUFFIX = re.compile(
     r"\s*[-–—|:]\s*(?:sciencedirect|science ?direct|pubmed(?: central)?|pmc|elsevier|"
-    r"springer(?:link)?|wiley online library|nature|mdpi|frontiers(?: media)?|"
+    r"springer(?:link|\s+nature(?:\s+link)?)?|wiley online library|nature|mdpi|frontiers(?: media)?|"
     r"oxford academic|taylor & francis(?: online)?|sage journals|jstor|"
     r"google scholar|semantic scholar|researchgate)\s*$",
     re.IGNORECASE,
@@ -2528,12 +3129,27 @@ def clean_source_title(packet: dict[str, Any]) -> str:
     """Strip publisher suffixes, preferring enrichment metadata when it agrees."""
     title = " ".join(str(packet.get("title") or "").split())
     stripped = PUBLISHER_TITLE_SUFFIX.sub("", title).strip() or title
+    journal = " ".join(str(packet.get("journal") or "").split())
+    if journal and " | " in stripped:
+        parts = [p.strip() for p in stripped.split(" | ") if p.strip()]
+        while len(parts) > 1 and (
+            normalize_evidence(parts[-1]) == normalize_evidence(journal)
+            or PUBLISHER_TITLE_SUFFIX.search(" | " + parts[-1])
+        ):
+            parts.pop()
+        stripped = " | ".join(parts)
     external = packet.get("external_metadata")
     crossref = external.get("crossref") if isinstance(external, dict) else None
     crossref_title = " ".join(
         str((crossref or {}).get("title") or "").split()
     ) if isinstance(crossref, dict) else ""
-    if crossref_title and normalize_evidence(crossref_title) == normalize_evidence(stripped):
+    if crossref_title and (
+        normalize_evidence(crossref_title) == normalize_evidence(stripped)
+        or (
+            " | " in title
+            and normalize_evidence(title).startswith(normalize_evidence(crossref_title))
+        )
+    ):
         return crossref_title
     return stripped or "Untitled Source"
 
@@ -2713,6 +3329,8 @@ def apply_draft_plan(
     critic_findings: list[dict[str, Any]] | None = None,
 ) -> str:
     ref_num, already_defined = shared_source_reference(markdown, packet)
+    if not already_defined:
+        markdown = _strip_empty_footnote_stubs(markdown)
     by_bullet, target_level = indexed_critic_findings(critic_findings, len(plan["bullets"]))
 
     def item_lines(index: int, item: dict[str, Any]) -> list[str]:
@@ -2723,6 +3341,11 @@ def apply_draft_plan(
         for finding in by_bullet.get(index, []):
             lines.append(render_critic_annotation(finding))
         return lines
+
+    target_heading_str = str(plan["heading"]).strip()
+    target_heading_level = heading_level(target_heading_str) or 2
+    sub_heading_hashes = "#" * min(target_heading_level + 1, 6)
+    target_heading_label = normalize_evidence(re.sub(r"^#{1,6}\s+", "", target_heading_str))
 
     if grouped_rendering_enabled(plan):
         grouped: dict[str, list[int]] = {}
@@ -2753,8 +3376,22 @@ def apply_draft_plan(
                 ).lstrip()
             )
             block_lines.append("")
+        # Under a ### (or deeper) target heading, if there is only one subsection group
+        # whose title duplicates/refines the target heading itself (e.g. ### Osteoarthritis
+        # + Knee Osteoarthritis), omit the redundant nested heading rather than emitting
+        # an empty parent heading or same-level sibling. Otherwise nest strictly deeper.
+        omit_redundant_sub = (
+            target_heading_level >= 3
+            and len(order) == 1
+            and target_heading_label
+            and (
+                target_heading_label in normalize_evidence(order[0])
+                or normalize_evidence(order[0]) in target_heading_label
+            )
+        )
         for title in order:
-            block_lines.extend([f"### {title}", ""])
+            if not omit_redundant_sub:
+                block_lines.extend([f"{sub_heading_hashes} {title}", ""])
             for index in grouped[title]:
                 block_lines.extend(item_lines(index, plan["bullets"][index]))
             block_lines.append("")
@@ -2772,7 +3409,7 @@ def apply_draft_plan(
         bullets = "\n".join(bullet_lines)
     updated = insert_under_heading(
         markdown,
-        heading=str(plan["heading"]).strip(),
+        heading=target_heading_str,
         parent_heading=str(plan.get("parent_heading") or "").strip(),
         bullet_block=bullets,
     )
@@ -2835,7 +3472,11 @@ def dead_anchor_links(markdown: str) -> list[str]:
     visible = strip_html_comments(markdown)
     anchors = re.findall(r"\]\(#([^)]+)\)", visible)
     valid = page_anchor_ids(markdown)
-    return sorted({anchor for anchor in anchors if anchor not in valid})
+    dead = {anchor for anchor in anchors if anchor not in valid}
+    # Also catch broken/relative publisher citation fragments such as (/article/...#ref-CR5
+    for match in re.findall(r"\(/article/[^)\s]+#ref-[^)\s\"]+", visible):
+        dead.add(match)
+    return sorted(dead)
 
 
 def heading_section_lines(markdown: str, heading: str) -> list[str]:
@@ -2878,6 +3519,51 @@ def inserted_section_lines(
     return inserted
 
 
+def rendered_heading_issues(original: str, updated: str) -> list[str]:
+    """Detect newly introduced empty headings or mis-nested sibling headings."""
+    issues: set[str] = set()
+    inserted = inserted_section_lines(original.splitlines(), updated.splitlines())
+    updated_lines = updated.splitlines()
+    # Build set of newly added heading lines (matched by content not present at same count before)
+    orig_headings: dict[str, int] = {}
+    for line in original.splitlines():
+        if heading_level(line):
+            orig_headings[line.strip()] = orig_headings.get(line.strip(), 0) + 1
+    inserted_headings: set[str] = set()
+    for line in inserted:
+        stripped = line.strip()
+        if heading_level(stripped):
+            if orig_headings.get(stripped, 0) > 0:
+                orig_headings[stripped] -= 1
+            else:
+                inserted_headings.add(stripped)
+    for idx, line in enumerate(updated_lines):
+        stripped = line.strip()
+        lvl = heading_level(stripped)
+        if not lvl or stripped not in inserted_headings:
+            continue
+        has_body = False
+        next_lvl = 0
+        for probe in range(idx + 1, len(updated_lines)):
+            p = updated_lines[probe].strip()
+            if not p or p.startswith("<!--"):
+                continue
+            if re.match(r"^\[\^\d+\]:", p):
+                break
+            p_lvl = heading_level(p)
+            if p_lvl:
+                next_lvl = p_lvl
+                break
+            has_body = True
+            break
+        if not has_body:
+            if next_lvl and next_lvl <= lvl:
+                issues.add(f"empty_added_heading:{stripped}")
+            elif not next_lvl:
+                issues.add(f"empty_added_heading:{stripped}")
+    return sorted(issues)
+
+
 def rendered_structure_issues(
     section_lines: list[str],
     packet: dict[str, Any],
@@ -2885,13 +3571,21 @@ def rendered_structure_issues(
 ) -> list[str]:
     """Structural rules for evidence-tier subsections under the target heading."""
     issues: set[str] = set()
+    target_lvl = heading_level(str(plan.get("heading") or "")) or 2
+    expected_sub_prefix = "#" * min(target_lvl + 1, 6) + " "
+    require_property_subsection = normalize_evidence(
+        str(plan.get("heading") or "")
+    ).endswith("healing properties")
     first_subsection_index: int | None = None
     for line_index, line in enumerate(section_lines):
-        if line.startswith("### "):
+        line_lvl = heading_level(line)
+        if line_lvl and line_lvl <= target_lvl:
+            issues.add("misnested_subsection_heading")
+        if line.startswith(expected_sub_prefix):
             if first_subsection_index is None:
                 first_subsection_index = line_index
         elif line.startswith("- "):
-            if first_subsection_index is None:
+            if require_property_subsection and first_subsection_index is None:
                 issues.add("bullet_outside_property_subsection")
             text = re.sub(r"\[\^\d+\]$", "", line[2:]).strip()
             if len(split_bullet_sentences(strip_scope_prefix(text, packet))) > 1:
@@ -3003,6 +3697,7 @@ def validate_rendered_markdown(
             issues.append("target_critic_annotation_missing")
     for anchor in dead_anchor_links(updated):
         issues.append(f"dead_anchor_link_{anchor}")
+    issues.extend(rendered_heading_issues(original, updated))
     added_lines = max(0, len(updated.splitlines()) - len(original.splitlines()))
     if added_lines > 160:
         issues.append("change_scope_too_large")
@@ -3196,6 +3891,29 @@ def publishing_policy() -> dict[str, Any]:
     return policy
 
 
+def load_local_research_skill(
+    skill_path: Path | None = None,
+) -> tuple[str, str, str]:
+    """Load the distilled local research skill text, resolved path, and SHA-256."""
+    configured = os.environ.get("LOCAL_RESEARCH_SKILL_PATH", "").strip()
+    path = (
+        skill_path.expanduser().resolve()
+        if skill_path is not None
+        else (
+            Path(configured).expanduser().resolve()
+            if configured
+            else Path(__file__).with_name("local_research_skill.md")
+        )
+    )
+    if not path.is_file():
+        return "", "", ""
+    content = path.read_text(encoding="utf-8").strip()
+    if not content:
+        return "", str(path), ""
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    return content, str(path), digest
+
+
 def style_context(tools_root: Path) -> str:
     documents = publishing_policy()["documents"]
     return f"GENERAL GUIDE:\n{documents['general']['content']}\n\nNATURAL HEALING GUIDE:\n{documents['natural']['content']}"
@@ -3264,7 +3982,16 @@ def simple_draft_prompt(
         }
         for candidate in candidates
     ]
-    preferred_entity = str((new_article_seed or {}).get("target_entity") or "")
+    top_existing_entity = (
+        str(candidates[0].get("title") or "")
+        if candidates and candidates[0].get("entity_compatible") and float(candidates[0].get("score") or 0) >= 400
+        else ""
+    )
+    preferred_entity = (
+        top_existing_entity
+        or str((new_article_seed or {}).get("target_entity") or "")
+        or (str(candidates[0].get("title") or "") if candidates else "")
+    )
     rules = """Extract and place the paper in this same pass.
 
 1. Extract the paper's core results as source_finding bullets. Also extract as much useful, non-duplicative traditional, historical, nutritional, or background healing information as the paper itself states as background_fact bullets. Do not follow or cite the paper's references.
@@ -3272,11 +3999,11 @@ def simple_draft_prompt(
 3. Preserve evidence strength and limitations. Rat/mouse/animal findings use evidence_scope animal, keep the species/model explicit in each bullet, and must not imply human efficacy. Do not request or emit a generic evidence-warning blockquote. Composition measurements use composition.
 4. Map each claim only to a page whose primary entity appears in both the claim text and exact quote. Prefer one focused target. Use an existing candidate when it is genuinely compatible; otherwise create the seeded entity page or another safe page under DOMAIN.
 5. For a new page, provide a neutral definition lead saying what the entity is, focused tags, and an existing category rationale. Do not put a health claim in an uncited definition lead.
-6. Under ## Healing Properties, give every bullet a concise property-named subsection such as Glycemic Control, Lipid Metabolism, Blood Pressure, Vitamin A Status, Nutrient Composition, or Carotenoid Content. Group related direct and background bullets under the same property where appropriate.
+6. Under ## Healing Properties, give every bullet a concise property-named subsection such as Glycemic Control, Lipid Metabolism, Blood Pressure, Vitamin A Status, Nutrient Composition, or Carotenoid Content. Group related direct and background bullets under the same property where appropriate. Never file a multi-disease list sentence under a single-organ subsection (such as Neuroprotection) unless the sentence states a specific neuroprotective mechanism or outcome.
 7. When SECTION_SUMMARY_CANDIDATES contains an objective/thesis for the selected entity, include the best one as section_summary. Its text may remove an introductory phrase such as 'The objective was to investigate whether' but must remain near-verbatim and retain the animal model.
-8. CORE_RESULT_CANDIDATES identifies distinct high-signal abstract findings. Include every materially distinct candidate supported by the selected target entity unless a more specific Results bullet already captures the same outcome. Do not omit separate vitamin, sugar-independence, comparative-efficacy, or limitation findings merely because another metabolic outcome was included.
+8. CORE_RESULT_CANDIDATES identifies distinct high-signal abstract findings, and BODY_EVIDENCE_CANDIDATES identifies rich verbatim mechanistic and quantitative outcomes from substantive body sections. For long papers and reviews, draw the MAJORITY of your bullets from substantive body sections (concrete molecular pathways, dosages, durations, animal/clinical trial outcomes) rather than repeating abstract summaries; aim for 8 to 14 distinct, substantive bullets when supported.
 9. BACKGROUND_CLAIM_CANDIDATES identifies useful source-exact background properties. When they support the selected target entity, include each distinct property and normally retain three to six such candidates when available. Publisher citation markers in their quotes are context only: remove those markers from visible text and still cite only the main scraped article.
-10. Prefer concrete Results outcomes, including quantitative findings when available. Keep the update useful but bounded: at most four target sections and sixteen bullets per section.
+10. Prefer concrete Results and body-section outcomes, including quantitative findings when available. Never emit review meta-text sentences describing what the article covers or summarizes (for example 'being summarized', 'this review discusses', or 'provide new opportunities for clinical research'). Keep the update useful but bounded: at most four target sections and sixteen bullets per section.
 11. Return needs_review only when source identity, evidence, taxonomy, or placement truly cannot be resolved from this packet. Return only the JSON object; there will be no repair or critic pass.
 12. Set study_type exactly as JSON_CONTRACT instructs. When a recorded study type is given, copy it character for character; put design detail such as trial counts in bullets, not in study_type.
 13. Never emit near-duplicate bullets: when two candidate passages report the same outcome (for example overlapping subgroup sentences), keep only the most complete one. Background_fact bullets must add a distinct property not already covered by a result bullet; do not pad with generic introduction sentences such as study aims, prevalence statistics, or food-source lists unless they state a healing property of the entity.
@@ -3296,6 +4023,11 @@ def simple_draft_prompt(
             "CORE_RESULT_CANDIDATES:\n"
             + json.dumps(
                 core_result_candidates(packet, preferred_entity=preferred_entity),
+                indent=2,
+            ),
+            "BODY_EVIDENCE_CANDIDATES:\n"
+            + json.dumps(
+                body_evidence_candidates(packet, preferred_entity=preferred_entity),
                 indent=2,
             ),
             "BACKGROUND_CLAIM_CANDIDATES:\n"
@@ -4455,6 +5187,12 @@ def run_local_publish(
     abstract_mode: str = "full",
     pipeline: str = "legacy",
     allow_duplicate_pr: bool = False,
+    archive_proton: bool = False,
+    archive_root: Path | None = None,
+    html2svg_mode: str = "auto",
+    html2svg_format: str = "svg",
+    skill_path: Path | None = None,
+    preloaded_packet: dict[str, Any] | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     # Imported lazily to keep the pure validators independently testable.
@@ -4525,6 +5263,10 @@ def run_local_publish(
     base_snapshot_temp: tempfile.TemporaryDirectory[str] | None = None
     client: LocalLLMClient | AgentCLIClient | None = None
     duplicate: dict[str, Any] | None = None
+    skill_text, resolved_skill_path, skill_sha256 = (
+        load_local_research_skill(skill_path) if pipeline == "simple" else ("", "", "")
+    )
+    archive_record: dict[str, Any] | None = None
 
     def finish(report: dict[str, Any]) -> dict[str, Any]:
         completed_at = datetime.now(timezone.utc)
@@ -4575,6 +5317,8 @@ def run_local_publish(
                     "tools_worktree": git_worktree_provenance(tools_root),
                     "content_base_ref": base_ref,
                     "content_base_revision": git_revision(content_repo, base_ref),
+                    "skill_path": resolved_skill_path,
+                    "skill_sha256": skill_sha256,
                     "options": {
                         "alert_name": alert_name,
                         "max_candidates": max_candidates,
@@ -4586,6 +5330,7 @@ def run_local_publish(
                         "domain": domain,
                         "publish": publish,
                         "passive_worker": passive_worker,
+                        "archive_proton": archive_proton,
                     },
                 },
             }
@@ -4645,16 +5390,21 @@ def run_local_publish(
 
     if progress:
         progress("scraping")
-    try:
-        packet = scrape_source_packet(source, scrape_markdown)
-    except Exception as exc:
-        return finish(
-            {
-                "status": "needs_review",
-                "reason": "source_retrieval_failed",
-                "retrieval_error": str(exc)[:4000],
-            }
-        )
+    if preloaded_packet is not None:
+        packet = json.loads(json.dumps(preloaded_packet))
+        if packet.get("body_markdown"):
+            scrape_markdown.write_text(str(packet["body_markdown"]), encoding="utf-8")
+    else:
+        try:
+            packet = scrape_source_packet(source, scrape_markdown)
+        except Exception as exc:
+            return finish(
+                {
+                    "status": "needs_review",
+                    "reason": "source_retrieval_failed",
+                    "retrieval_error": str(exc)[:4000],
+                }
+            )
     packet_validation = validate_source_packet(packet)
     if not packet_validation.ok:
         report = {
@@ -4809,6 +5559,7 @@ def run_local_publish(
             else "You are a conservative research publishing planner. Follow the supplied style guides and JSON contract exactly.\n\n"
         )
         + style_context(tools_root)
+        + (f"\n\nLOCAL RESEARCH SKILL:\n{skill_text}" if skill_text else "")
     )
     plan: dict[str, Any] = {}
     deterministic = ValidationResult(False, ["draft_not_attempted"])
@@ -4891,8 +5642,6 @@ def run_local_publish(
                 ),
             )
         except ModelOutputJSONError as exc:
-            if pipeline == "simple":
-                return model_failure("drafting_invalid_json", exc)
             source_call = client.calls[-1] if client.calls else {}
             repair_record: dict[str, Any] = {
                 "attempt": attempt_number,
@@ -4906,41 +5655,62 @@ def run_local_publish(
             }
             format_repairs.append(repair_record)
             if source_call.get("finish_reason") == "length":
-                repair_record.update(
-                    {
-                        "status": "not_attempted",
-                        "reason": "draft_output_truncated_at_completion_limit",
-                    }
+                salvaged = (
+                    recover_truncated_simple_draft_json(exc.raw_output)
+                    if pipeline == "simple"
+                    else None
                 )
-                return model_failure("draft_output_truncated", exc)
-            try:
-                if progress:
-                    progress(f"format_repair_attempt_{attempt_number}")
-                plan = client.json_completion(
-                    system=(
-                        "You repair JSON syntax only. Preserve every field, string, array, "
-                        "claim, quote, citation, and decision exactly as supplied. Return only "
-                        "one syntactically valid JSON object. Do not add, remove, reinterpret, "
-                        "or fact-check content."
-                    ),
-                    user="MALFORMED_JSON_TO_REPAIR:\n" + exc.raw_output,
-                    max_tokens=MAX_DRAFT_OUTPUT_TOKENS,
-                )
-                repair_record.update(
-                    {
-                        "status": "repaired",
-                        "repair_call": len(client.calls),
-                    }
-                )
-            except Exception as repair_exc:
-                repair_record.update(
-                    {
-                        "status": "failed",
-                        "repair_call": len(client.calls),
-                        "error": str(repair_exc)[:1000],
-                    }
-                )
-                return model_failure("draft_format_repair", repair_exc)
+                if salvaged is not None:
+                    plan = salvaged
+                    repair_record.update(
+                        {
+                            "status": "repaired_truncated",
+                            "reason": "salvaged_complete_bullets_before_truncation",
+                            "salvaged_target_count": len(plan.get("target_proposals") or []),
+                            "salvaged_bullet_count": sum(
+                                len(t.get("bullets") or [])
+                                for t in (plan.get("target_proposals") or [])
+                                if isinstance(t, dict)
+                            ),
+                        }
+                    )
+                else:
+                    repair_record.update(
+                        {
+                            "status": "not_attempted",
+                            "reason": "draft_output_truncated_at_completion_limit",
+                        }
+                    )
+                    return model_failure("draft_output_truncated", exc)
+            else:
+                try:
+                    if progress:
+                        progress(f"format_repair_attempt_{attempt_number}")
+                    plan = client.json_completion(
+                        system=(
+                            "You repair JSON syntax only. Preserve every field, string, array, "
+                            "claim, quote, citation, and decision exactly as supplied. Return only "
+                            "one syntactically valid JSON object. Do not add, remove, reinterpret, "
+                            "or fact-check content."
+                        ),
+                        user="MALFORMED_JSON_TO_REPAIR:\n" + exc.raw_output,
+                        max_tokens=MAX_DRAFT_OUTPUT_TOKENS,
+                    )
+                    repair_record.update(
+                        {
+                            "status": "repaired",
+                            "repair_call": len(client.calls),
+                        }
+                    )
+                except Exception as repair_exc:
+                    repair_record.update(
+                        {
+                            "status": "failed",
+                            "repair_call": len(client.calls),
+                            "error": str(repair_exc)[:1000],
+                        }
+                    )
+                    return model_failure("draft_format_repair", repair_exc)
         except Exception as exc:
             return model_failure("drafting", exc)
         simple_normalization = (
@@ -5263,6 +6033,41 @@ def run_local_publish(
     if callable(close_client):
         close_client()
 
+    # Preserve source material (PDF or html2svg vector capture) and upload to
+    # Proton Drive BEFORE rendering Markdown footnotes so **Copy:** links are included.
+    if archive_proton:
+        from .archive import capture_source_archive, upload_archive_to_proton_drive
+
+        resolved_archive_root = (
+            archive_root
+            if archive_root is not None
+            else (tools_root / "runtime" / "archives")
+        )
+        try:
+            captured = capture_source_archive(
+                source,
+                archive_root=resolved_archive_root,
+                packet=packet,
+                html2svg_mode=html2svg_mode,
+                html2svg_format=html2svg_format,
+            )
+            year_subdir = datetime.now(timezone.utc).strftime("%Y")
+            proton_res = upload_archive_to_proton_drive(
+                Path(captured["archive_path"]),
+                subdir=year_subdir,
+                create_public_url=True,
+            )
+            archive_record = {"capture": captured, "proton": proton_res}
+            public_url = str(proton_res.get("public_url") or "").strip()
+            if public_url:
+                existing_urls = list(packet.get("archive_urls") or [])
+                if public_url not in existing_urls:
+                    existing_urls.insert(0, public_url)
+                packet["archive_urls"] = existing_urls
+        except Exception as exc:
+            archive_record = {"error": str(exc)[:2000]}
+        report["archive"] = archive_record
+
     if publication_enabled and progress:
         progress("publishing")
     runtime_root = tools_root / "runtime" / "local-publisher"
@@ -5427,5 +6232,5 @@ def run_local_publish(
 def configured_client_values() -> tuple[str, str]:
     return (
         os.environ.get("LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1"),
-        os.environ.get("LOCAL_LLM_MODEL", "qwen3.8-27b-q8_0-mtp"),
+        os.environ.get("LOCAL_LLM_MODEL", "qwen3.8-flash-next-ud-q4_k_xl-mtp"),
     )

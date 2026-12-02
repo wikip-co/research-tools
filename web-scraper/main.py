@@ -977,14 +977,35 @@ def normalize_title_key(value: str) -> str:
     return _re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
 
 
+def _strip_publisher_title_suffix(value: str) -> str:
+    text = (value or "").strip()
+    if " | " in text:
+        head = text.split(" | ", 1)[0].strip()
+        if len(head.split()) >= 3:
+            text = head
+    text = _re.sub(
+        r"\s*[-–—]\s*(?:pmc|pubmed(?: central)?|sciencedirect|springer(?:link|\s+nature(?:\s+link)?)?|nature|mdpi|frontiers)\s*$",
+        "",
+        text,
+        flags=_re.IGNORECASE,
+    ).strip()
+    return text
+
+
 def title_match_score(left: str, right: str) -> float:
-    left_terms = set(normalize_title_key(left).split())
-    right_terms = set(normalize_title_key(right).split())
-    if not left_terms or not right_terms:
-        return 0.0
-    if left_terms == right_terms:
-        return 1.0
-    return len(left_terms & right_terms) / max(len(left_terms), len(right_terms))
+    def _score(a: str, b: str) -> float:
+        left_terms = set(normalize_title_key(a).split())
+        right_terms = set(normalize_title_key(b).split())
+        if not left_terms or not right_terms:
+            return 0.0
+        if left_terms == right_terms:
+            return 1.0
+        return len(left_terms & right_terms) / max(len(left_terms), len(right_terms))
+
+    return max(
+        _score(left, right),
+        _score(_strip_publisher_title_suffix(left), _strip_publisher_title_suffix(right)),
+    )
 
 
 def strip_markup(value: str) -> str:
@@ -1124,11 +1145,22 @@ def fetch_unpaywall_metadata(doi: str) -> dict[str, Any]:
         f"{quote(doi, safe='')}?email={quote(UNPAYWALL_EMAIL)}"
     )
     best_location = payload.get("best_oa_location") or {}
+    oa_pdf_urls: list[str] = []
+    seen: set[str] = set()
+    for location in [best_location, *(payload.get("oa_locations") or [])]:
+        if not isinstance(location, dict):
+            continue
+        pdf_url = normalize_whitespace(str(location.get("url_for_pdf") or ""))
+        if pdf_url.startswith(("http://", "https://")) and pdf_url not in seen:
+            seen.add(pdf_url)
+            oa_pdf_urls.append(pdf_url)
     return {
         "is_open_access": bool(payload.get("is_oa")),
         "best_open_access_url": normalize_whitespace(
             best_location.get("url_for_pdf") or best_location.get("url", "")
         ),
+        "url_for_pdf": oa_pdf_urls[0] if oa_pdf_urls else "",
+        "oa_pdf_urls": oa_pdf_urls,
         "oa_status": normalize_whitespace(payload.get("oa_status", "")),
     }
 
@@ -1785,6 +1817,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "off", "force"],
         help="Cloudflare bypass via FlareSolverr: auto, off, or force.",
     )
+    parser.add_argument(
+        "--html-file",
+        help="Optional local HTML snapshot (e.g. captured via the browse tool) to extract instead of fetching over the network.",
+    )
     return parser
 
 
@@ -1794,12 +1830,31 @@ def main(argv: list[str] | None = None) -> int:
     output_path = args.output or args.legacy_output
 
     try:
-        data = scrape_article(
-            args.source,
-            agent_browser_mode=args.agent_browser_mode,
-            flaresolverr_mode=args.flaresolverr_mode,
-            scrapling_mode=args.scrapling_mode,
-        )
+        if getattr(args, "html_file", None):
+            html_path = Path(args.html_file).expanduser().resolve()
+            if not html_path.is_file():
+                raise FileNotFoundError(f"HTML snapshot not found: {html_path}")
+            html = html_path.read_text(encoding="utf-8", errors="replace")
+            data = extract_article_data(
+                args.source,
+                html,
+                retrieval_backend="browse_snapshot",
+                requested_url=args.source,
+            )
+            validate_requested_identity(data, args.source)
+            if has_fatal_extraction_issue(data):
+                raise RuntimeError(
+                    "Supplied HTML snapshot failed packet validation ("
+                    + ", ".join(extraction_issues(data))
+                    + ")"
+                )
+        else:
+            data = scrape_article(
+                args.source,
+                agent_browser_mode=args.agent_browser_mode,
+                flaresolverr_mode=args.flaresolverr_mode,
+                scrapling_mode=args.scrapling_mode,
+            )
         packet = markdown_packet(data)
 
         if output_path:

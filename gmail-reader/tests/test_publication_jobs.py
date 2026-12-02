@@ -516,6 +516,60 @@ class PublicationJobTests(unittest.TestCase):
         self.assertEqual(status["in_flight"], [])
         self.assertTrue(status["oldest_waiting_created_at"])
 
+    def test_job_transitions_sync_papers_workflow_state(self) -> None:
+        job_id = enqueue_publication_job(
+            db_path=self.db_path, identifier="article-1", max_attempts=3
+        )["job"]["job_id"]
+        claimed = claim_publication_job(db_path=self.db_path, worker="worker-a", lease_seconds=300)
+        token = claimed["job"]["lease_token"]
+
+        set_publication_job_state(
+            db_path=self.db_path,
+            job_id=job_id,
+            state="matching",
+            worker="worker-a",
+            lease_token=token,
+        )
+        conn = ensure_db(self.db_path)
+        job_after_match = conn.execute("SELECT paper_key FROM publication_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        paper_key = job_after_match["paper_key"]
+        self.assertTrue(paper_key)
+        paper = conn.execute("SELECT * FROM papers WHERE paper_key = ?", (paper_key,)).fetchone()
+        self.assertEqual(paper["workflow_state"], "scraped")
+        self.assertTrue(paper["scraped_at"])
+        conn.close()
+
+        set_publication_job_state(
+            db_path=self.db_path,
+            job_id=job_id,
+            state="validated",
+            worker="worker-a",
+            lease_token=token,
+            target_path="Natural Healing/Chemicals/curcumin.md",
+        )
+        conn = ensure_db(self.db_path)
+        paper = conn.execute("SELECT * FROM papers WHERE paper_key = ?", (paper_key,)).fetchone()
+        self.assertEqual(paper["workflow_state"], "drafted")
+        self.assertEqual(paper["matched_content_path"], "Natural Healing/Chemicals/curcumin.md")
+        self.assertTrue(paper["drafted_at"])
+        conn.close()
+
+        set_publication_job_state(
+            db_path=self.db_path,
+            job_id=job_id,
+            state="pr_open",
+            target_path="Natural Healing/Chemicals/curcumin.md",
+            commit="abc1234",
+            pr="https://github.com/wikip-co/content/pull/34",
+        )
+        conn = ensure_db(self.db_path)
+        paper = conn.execute("SELECT * FROM papers WHERE paper_key = ?", (paper_key,)).fetchone()
+        self.assertEqual(paper["workflow_state"], "pr_open")
+        self.assertEqual(paper["published_commit"], "abc1234")
+        self.assertEqual(paper["published_pr"], "https://github.com/wikip-co/content/pull/34")
+        self.assertTrue(paper["pr_opened_at"])
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1326,16 +1326,38 @@ def upsert_articles(
     return inserted, selected, review
 
 
-def sync_messages(db_path: Path, days_back: int, after: str | None, before: str | None, max_messages: int | None, base_query: str) -> dict[str, Any]:
+def sync_messages(
+    db_path: Path,
+    days_back: int,
+    after: str | None,
+    before: str | None,
+    max_messages: int | None,
+    base_query: str,
+    *,
+    skip_existing: bool = True,
+) -> dict[str, Any]:
     conn = ensure_db(db_path)
     effective_after, effective_before = compute_window(days_back, after, before)
     query = gmail_query(base_query, effective_after, effective_before)
     message_refs = list_message_ids(query, max_messages)
 
+    existing_ids: set[str] = set()
+    if skip_existing and message_refs:
+        candidate_ids = [ref["id"] for ref in message_refs if ref.get("id")]
+        for start in range(0, len(candidate_ids), 500):
+            chunk = candidate_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT message_id FROM messages WHERE message_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            existing_ids.update(row["message_id"] for row in rows)
+
     summary = {
         "db_path": str(db_path),
         "query": query,
         "message_count": 0,
+        "skipped_existing_count": 0,
         "article_count": 0,
         "selected_count": 0,
         "review_count": 0,
@@ -1343,6 +1365,9 @@ def sync_messages(db_path: Path, days_back: int, after: str | None, before: str 
     }
 
     for ref in message_refs:
+        if skip_existing and ref.get("id") in existing_ids:
+            summary["skipped_existing_count"] += 1
+            continue
         message = get_message(ref["id"])
         payload = message.get("payload", {})
         headers = header_map(payload)
@@ -1438,16 +1463,20 @@ def mark_article_processed(db_path: Path, article_url: str) -> dict[str, Any]:
     paper_key, canonical_url, normalized_doi, normalized_pmid = paper_identity("", article_url, article_url, "")
     cur = None
     if normalized_doi or normalized_pmid or canonical_url:
+        clauses = ["paper_key = ?"]
+        lookup_params: list[Any] = [paper_key]
+        if canonical_url:
+            clauses.append("canonical_url = ?")
+            lookup_params.append(canonical_url)
+        if normalized_doi:
+            clauses.append("doi = ?")
+            lookup_params.append(normalized_doi)
+        if normalized_pmid:
+            clauses.append("pmid = ?")
+            lookup_params.append(normalized_pmid)
         paper_row = conn.execute(
-            """
-            SELECT paper_key FROM papers
-            WHERE paper_key = ?
-               OR canonical_url = ?
-               OR doi = ?
-               OR pmid = ?
-            LIMIT 1
-            """,
-            (paper_key, canonical_url, normalized_doi, normalized_pmid),
+            f"SELECT paper_key FROM papers WHERE {' OR '.join(clauses)} LIMIT 1",
+            lookup_params,
         ).fetchone()
         if paper_row:
             cur = conn.execute(
@@ -2279,6 +2308,133 @@ def claim_publication_job(
     return {"claimed": True, "job": dict(claimed)}
 
 
+PUBLICATION_JOB_TO_PAPER_WORKFLOW_STATE = {
+    "matching": "scraped",
+    "drafting": "matched",
+    "validating": "drafted",
+    "validated": "drafted",
+    "publishing": "drafted",
+    "pr_open": "pr_open",
+}
+
+
+def _sync_paper_workflow_state_for_job(
+    conn: sqlite3.Connection,
+    *,
+    job_row: sqlite3.Row,
+    job_state: str,
+    now: str,
+    updates: dict[str, str],
+) -> None:
+    """Keep papers.workflow_state synchronized atomically with publication_jobs transitions."""
+    mapped_state = PUBLICATION_JOB_TO_PAPER_WORKFLOW_STATE.get(job_state, "")
+    target_path = updates.get("target_path", "") or str(job_row["target_path"] or "")
+    commit_sha = updates.get("commit", "") or str(job_row["commit_sha"] or "")
+    pr_url = updates.get("pr", "") or str(job_row["pr_url"] or "")
+    if not (mapped_state or target_path or commit_sha or pr_url):
+        return
+
+    paper_key = (updates.get("paper_key", "") or str(job_row["paper_key"] or "")).strip()
+    article_row = conn.execute(
+        "SELECT article_key, paper_key, title, article_url, scholar_url FROM articles WHERE article_key = ?",
+        (job_row["article_key"],),
+    ).fetchone()
+    if not paper_key and article_row and article_row["paper_key"]:
+        paper_key = str(article_row["paper_key"]).strip()
+
+    existing = (
+        conn.execute("SELECT * FROM papers WHERE paper_key = ?", (paper_key,)).fetchone()
+        if paper_key
+        else None
+    )
+    if existing is None:
+        source_url = str(job_row["source_url"] or "")
+        canonical_source = str(job_row["canonical_source_url"] or canonicalize_url(source_url))
+        title = (
+            str(article_row["title"]).strip()
+            if article_row and article_row["title"]
+            else (canonical_source or source_url or str(job_row["article_key"]))
+        )
+        derived_state = derive_workflow_state(
+            mapped_state or "discovered",
+            matched_content_path=target_path,
+            commit=commit_sha,
+            pr=pr_url,
+        )
+        paper = upsert_paper_record(
+            conn,
+            title=title,
+            article_url=source_url,
+            workflow_state=derived_state,
+            matched_content_path=target_path,
+        )
+        paper_key = str(paper["paper_key"])
+        if commit_sha or pr_url:
+            conn.execute(
+                """
+                UPDATE papers
+                SET published_commit = COALESCE(NULLIF(?, ''), published_commit),
+                    published_pr = COALESCE(NULLIF(?, ''), published_pr),
+                    updated_at = ?
+                WHERE paper_key = ?
+                """,
+                (commit_sha, pr_url, now, paper_key),
+            )
+        conn.execute(
+            "UPDATE publication_jobs SET paper_key = COALESCE(NULLIF(paper_key, ''), ?) WHERE job_id = ?",
+            (paper_key, int(job_row["job_id"])),
+        )
+        if article_row and not article_row["paper_key"]:
+            conn.execute(
+                "UPDATE articles SET paper_key = ?, updated_at = ? WHERE article_key = ?",
+                (paper_key, now, article_row["article_key"]),
+            )
+        return
+
+    current_state = str(existing["workflow_state"] or "discovered")
+    desired_state = derive_workflow_state(
+        mapped_state or current_state,
+        matched_content_path=target_path or str(existing["matched_content_path"] or ""),
+        commit=commit_sha or str(existing["published_commit"] or ""),
+        pr=pr_url or str(existing["published_pr"] or ""),
+    )
+    next_state = (
+        desired_state
+        if workflow_state_rank(desired_state) >= workflow_state_rank(current_state)
+        else current_state
+    )
+    next_rank = workflow_state_rank(next_state)
+    paper_assignments = [
+        "workflow_state = ?",
+        "workflow_state_updated_at = ?",
+        "matched_content_path = COALESCE(NULLIF(?, ''), matched_content_path)",
+        "published_commit = COALESCE(NULLIF(?, ''), published_commit)",
+        "published_pr = COALESCE(NULLIF(?, ''), published_pr)",
+        "updated_at = ?",
+    ]
+    paper_params: list[Any] = [
+        next_state,
+        now if next_state != current_state else (existing["workflow_state_updated_at"] or now),
+        target_path,
+        commit_sha,
+        pr_url,
+        now,
+    ]
+    for wf_state, ts_col in WORKFLOW_STATE_TIMESTAMP_COLUMNS.items():
+        if next_rank >= workflow_state_rank(wf_state):
+            paper_assignments.append(f"{ts_col} = COALESCE(NULLIF({ts_col}, ''), ?)")
+            paper_params.append(now)
+    paper_params.append(paper_key)
+    conn.execute(
+        f"UPDATE papers SET {', '.join(paper_assignments)} WHERE paper_key = ?",
+        paper_params,
+    )
+    conn.execute(
+        "UPDATE publication_jobs SET paper_key = COALESCE(NULLIF(paper_key, ''), ?) WHERE job_id = ?",
+        (paper_key, int(job_row["job_id"])),
+    )
+
+
 def set_publication_job_state(
     *,
     db_path: Path,
@@ -2398,6 +2554,13 @@ def set_publication_job_state(
                 """,
                 (now, now, row["article_key"]),
             )
+        _sync_paper_workflow_state_for_job(
+            conn,
+            job_row=row,
+            job_state=state,
+            now=now,
+            updates=updates,
+        )
         conn.commit()
         updated = conn.execute("SELECT * FROM publication_jobs WHERE job_id = ?", (job_id,)).fetchone()
         return {"job": dict(updated)}

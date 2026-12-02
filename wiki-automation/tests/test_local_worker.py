@@ -165,6 +165,43 @@ class LocalWorkerTests(unittest.TestCase):
             [(7, "lease_lost"), (8, "needs_review")],
         )
 
+    def test_scrape_retrieval_failure_retries_until_exhausted(self) -> None:
+        queue = FakeQueue(
+            [
+                job(7, token=1, attempts=1, max_attempts=3),
+                job(8, token=2, attempts=3, max_attempts=3),
+            ]
+        )
+
+        def publish(**kwargs):
+            return {
+                "status": "needs_review",
+                "reason": "source_retrieval_failed",
+                "retrieval_error": "HTTP 502 from publisher",
+            }
+
+        result = self.run_worker(queue, publish)
+        self.assertEqual(
+            [(item["job_id"], item["status"]) for item in result["processed"]],
+            [(7, "retry"), (8, "failed")],
+        )
+        final_updates = [
+            (
+                c[c.index("set-publication-job-state") + 1],
+                c[c.index("--state") + 1],
+                c[c.index("--error") + 1],
+            )
+            for c in queue.updates
+            if "--error" in c
+        ]
+        self.assertEqual(
+            final_updates,
+            [
+                ("7", "retry", "HTTP 502 from publisher"),
+                ("8", "failed", "HTTP 502 from publisher"),
+            ],
+        )
+
 
 class RunCommandTests(unittest.TestCase):
     def test_commands_cannot_prompt_and_time_out(self) -> None:

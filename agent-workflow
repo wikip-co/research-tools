@@ -172,7 +172,9 @@ Usage:
   agent-workflow search "<query>" [wiki-automation search args...]
   agent-workflow prepare "<url>" [wiki-automation prepare args...]
   agent-workflow intake "<url-or-pdf>" [wiki-automation intake args...]
-  agent-workflow local-publish "<url-or-pdf>" --domain "Natural Healing" [--backend local|codex|claude|grok] [--model MODEL] [--publish] [--allow-duplicate-pr]
+  agent-workflow local-publish "<url-or-pdf>" --domain "Natural Healing" [--backend local|codex|claude|grok|agy] [--model MODEL] [--archive-proton] [--publish] [--allow-duplicate-pr]
+  agent-workflow pr-revise [--pr N | --list-pending] [--backend codex|agy|claude] [--publish]
+  agent-workflow distill-pr --pr N [--backend codex|agy|claude] [--trials 1] [--promote]
   agent-workflow enqueue-local "<article-key-or-url>" --domain "Natural Healing"
   agent-workflow enqueue-local-backlog --domain "Natural Healing" [--min-score N] [--limit N]
   agent-workflow local-worker [--max-jobs N] [--publish]
@@ -767,6 +769,12 @@ main() {
       ;;
     publish-pr)
       run_publish_pr "$@"
+      ;;
+    pr-revise)
+      run_wiki_command pr-revise "$@"
+      ;;
+    distill-pr)
+      run_wiki_command distill-pr "$@"
       ;;
     triage-ui)
       run_triage_ui "$@"
